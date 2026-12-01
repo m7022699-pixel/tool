@@ -33,6 +33,7 @@ import { VideoRendererEngine } from '../utils/videoExporter';
 import { BulkTemplateSetup } from './BulkTemplateSetup';
 import { BulkMusicSection } from './BulkMusicSection';
 import { BulkPreviewModal } from './BulkPreviewModal';
+import { DurationNumberInput } from './DurationNumberInput';
 import {
   Upload,
   Play,
@@ -228,9 +229,20 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
         }
       }
 
+      const bgChanged =
+        (existing?.backgroundMedia?.id || '') !== (bgMedia?.id || '') ||
+        (existing?.backgroundMedia?.url || '') !== (bgMedia?.url || '');
+      const seqChanged = [0, 1, 2].some(
+        (slotIdx) =>
+          (existing?.sequenceMedia?.[slotIdx]?.id || '') !== (seqMedia[slotIdx]?.id || '') ||
+          (existing?.sequenceMedia?.[slotIdx]?.url || '') !== (seqMedia[slotIdx]?.url || '')
+      );
       const contentChanged =
         existing &&
-        (existing.scriptRaw !== resolvedScript || existing.title !== resolvedTitle);
+        (existing.scriptRaw !== resolvedScript ||
+          existing.title !== resolvedTitle ||
+          bgChanged ||
+          seqChanged);
 
       nextQueue.push({
         id: existing?.id || `bulk-row-${Date.now()}-${i}`,
@@ -380,14 +392,26 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
     const nextPool = mediaPool.filter((m) => m.id !== assetId);
     onMediaPoolChange(nextPool);
     onQueueChange((prev) =>
-      prev.map((row) => ({
-        ...row,
-        backgroundMedia:
-          row.backgroundMedia?.id === assetId ? null : row.backgroundMedia,
-        sequenceMedia: row.sequenceMedia.map((s) =>
-          s?.id === assetId ? null : s
-        ),
-      }))
+      prev.map((row) => {
+        const bgRemoved = row.backgroundMedia?.id === assetId;
+        const seqRemoved = row.sequenceMedia.some((s) => s?.id === assetId);
+        if (!bgRemoved && !seqRemoved) return row;
+        return {
+          ...row,
+          backgroundMedia: bgRemoved ? null : row.backgroundMedia,
+          sequenceMedia: row.sequenceMedia.map((s) =>
+            s?.id === assetId ? null : s
+          ),
+          ...(row.status === 'completed'
+            ? {
+                status: 'pending' as const,
+                progressPercent: 0,
+                exportedVideo: undefined,
+                reviewed: false,
+              }
+            : {}),
+        };
+      })
     );
   };
 
@@ -766,17 +790,13 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
             <div className="flex items-center gap-1.5 bg-neutral-950 border border-neutral-800 rounded-md px-2 py-0.5">
               <Clock className="w-3 h-3 text-rose-400 shrink-0" />
               <span className="text-neutral-400">Length:</span>
-              <input
-                type="number"
+              <DurationNumberInput
                 disabled={isBatchRendering}
                 min={2}
                 max={60}
                 value={baseProject.durationSeconds}
-                onChange={(e) => {
-                  const val = Number(e.target.value);
-                  if (Number.isFinite(val)) onUpdateDuration(val);
-                }}
-                aria-label="Custom batch video length in seconds"
+                onCommit={onUpdateDuration}
+                ariaLabel="Custom batch video length in seconds"
                 className="w-10 bg-neutral-900 border border-neutral-800 rounded px-1 py-0.5 text-xs text-rose-400 font-bold font-mono text-center tabular-nums focus:outline-none focus:border-amber-400"
               />
               <span className="text-neutral-400 font-mono">s</span>

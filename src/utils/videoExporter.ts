@@ -808,7 +808,7 @@ export class VideoRendererEngine {
                 overlayBitmaps,
                 preRenderedPanelBitmap,
                 logoBitmap: null,
-                useAudioTrack,
+                useAudioTrack: useAudioTrack && workerAudioChunks.length > 0,
                 audioSampleRate,
                 audioChunks: workerAudioChunks,
               };
@@ -889,27 +889,6 @@ export class VideoRendererEngine {
           throw new Error('No supported H.264 VideoEncoder config found');
         }
 
-        // Check AAC AudioEncoder support
-        let useAudioTrack = false;
-        const audioSampleRate = 48000;
-        const audioConfig: AudioEncoderConfig = {
-          codec: 'mp4a.40.2',
-          sampleRate: audioSampleRate,
-          numberOfChannels: 2,
-          bitrate: 128_000,
-        };
-        if (
-          typeof AudioEncoder !== 'undefined' &&
-          typeof AudioData !== 'undefined'
-        ) {
-          try {
-            const aSup = await AudioEncoder.isConfigSupported(audioConfig);
-            useAudioTrack = !!aSup.supported;
-          } catch {
-            useAudioTrack = false;
-          }
-        }
-
         const useOffscreen = typeof OffscreenCanvas !== 'undefined';
         const renderCanvas: HTMLCanvasElement | OffscreenCanvas = useOffscreen
           ? new OffscreenCanvas(width, height)
@@ -921,7 +900,7 @@ export class VideoRendererEngine {
         // Initialize opaque 2D context once to avoid alpha-channel readback overhead per VideoFrame
         renderCanvas.getContext('2d', { alpha: false });
 
-        // Render frame 0 for poster image (seek any video layers in parallel)
+        // Render frame 0 for poster image (seek any video layers in parallel) and prepare AAC audio chunks
         const seekFrame0: Promise<number>[] = [];
         if (optimizedBgMedia instanceof HTMLVideoElement) {
           seekFrame0.push(seekVideoFrame(optimizedBgMedia, 0, fps));
@@ -931,8 +910,20 @@ export class VideoRendererEngine {
             seekFrame0.push(seekVideoFrame(el, 0, fps));
           }
         }
-        if (seekFrame0.length > 0) {
-          await Promise.all(seekFrame0);
+        const [, mainAudioChunks] = await Promise.all([
+          seekFrame0.length > 0 ? Promise.all(seekFrame0) : Promise.resolve([]),
+          useAudioTrack
+            ? ensureEncodedAudioChunks().catch((audioErr) => {
+                if (signal.aborted) throw audioErr;
+                console.warn('Offline audio encode error:', audioErr);
+                return [] as SerializedAudioChunk[];
+              })
+            : Promise.resolve([] as SerializedAudioChunk[]),
+        ]);
+        if (signal.aborted) {
+          renderCanvas.width = 0;
+          renderCanvas.height = 0;
+          throw new Error('Rendering cancelled by user');
         }
         renderCanvasFrame(
           renderCanvas,
@@ -958,6 +949,7 @@ export class VideoRendererEngine {
         })();
         const posterUrl = URL.createObjectURL(posterBlob);
 
+        const hasAudioChunks = useAudioTrack && mainAudioChunks.length > 0;
         const target = new ArrayBufferTarget();
         const muxer = new Muxer({
           target,
@@ -966,7 +958,7 @@ export class VideoRendererEngine {
             width,
             height,
           },
-          ...(useAudioTrack
+          ...(hasAudioChunks
             ? {
                 audio: {
                   codec: 'aac',
@@ -1075,22 +1067,16 @@ export class VideoRendererEngine {
         };
 
         try {
-          if (useAudioTrack) {
-            try {
-              const chunks = await ensureEncodedAudioChunks();
-              for (let ci = 0; ci < chunks.length; ci++) {
-                const c = chunks[ci];
-                muxer.addAudioChunkRaw(
-                  new Uint8Array(c.data),
-                  c.type,
-                  c.timestamp,
-                  c.duration,
-                  c.meta
-                );
-              }
-            } catch (audioErr) {
-              if (signal.aborted) throw audioErr;
-              console.warn('Offline audio encode error:', audioErr);
+          if (hasAudioChunks) {
+            for (let ci = 0; ci < mainAudioChunks.length; ci++) {
+              const c = mainAudioChunks[ci];
+              muxer.addAudioChunkRaw(
+                new Uint8Array(c.data),
+                c.type,
+                c.timestamp,
+                c.duration,
+                c.meta
+              );
             }
           }
 

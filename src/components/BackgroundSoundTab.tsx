@@ -31,6 +31,7 @@ export const BackgroundSoundTab: React.FC<BackgroundSoundTabProps> = ({
   const audioPreviewRef = useRef<HTMLAudioElement | null>(null);
   const synthSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const synthCtxRef = useRef<AudioContext | null>(null);
+  const synthGainRef = useRef<GainNode | null>(null);
 
   // Stop any playing sound on unmount
   useEffect(() => {
@@ -52,6 +53,7 @@ export const BackgroundSoundTab: React.FC<BackgroundSoundTabProps> = ({
       }
       synthSourceRef.current = null;
     }
+    synthGainRef.current = null;
     if (synthCtxRef.current) {
       try {
         synthCtxRef.current.close();
@@ -144,6 +146,7 @@ export const BackgroundSoundTab: React.FC<BackgroundSoundTabProps> = ({
 
       source.start();
       synthSourceRef.current = source;
+      synthGainRef.current = gain;
       setActivePresetPreview(track);
       setIsPlayingPreview(true);
     } catch (err) {
@@ -397,6 +400,9 @@ export const BackgroundSoundTab: React.FC<BackgroundSoundTabProps> = ({
                   if (audioPreviewRef.current) {
                     audioPreviewRef.current.volume = val;
                   }
+                  if (synthGainRef.current) {
+                    synthGainRef.current.gain.value = val;
+                  }
                 }}
                 className="w-full accent-rose-600 h-1.5 bg-neutral-800 rounded-lg appearance-none cursor-pointer"
               />
@@ -411,7 +417,13 @@ export const BackgroundSoundTab: React.FC<BackgroundSoundTabProps> = ({
               <input
                 type="checkbox"
                 checked={audio.loop ?? true}
-                onChange={(e) => onChange({ loop: e.target.checked })}
+                onChange={(e) => {
+                  const loopVal = e.target.checked;
+                  onChange({ loop: loopVal });
+                  if (audioPreviewRef.current) {
+                    audioPreviewRef.current.loop = loopVal;
+                  }
+                }}
                 className="accent-rose-600 w-4 h-4 cursor-pointer"
               />
             </div>

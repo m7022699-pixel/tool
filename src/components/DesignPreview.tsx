@@ -21,6 +21,8 @@ import {
   evaluateTrackTransformAtTime,
   getActiveSequenceSlotsAtTime,
 } from '../utils/keyframeAnimation';
+import { createLoopAudioBuffer } from '../utils/audioGenerator';
+import { DurationNumberInput } from './DurationNumberInput';
 import {
   Play,
   Pause,
@@ -114,6 +116,9 @@ export const DesignPreview: React.FC<DesignPreviewProps> = ({
   const viewportRef = useRef<HTMLDivElement>(null);
   const [isPreviewMuted, setIsPreviewMuted] = useState(false);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const synthCtxRef = useRef<AudioContext | null>(null);
+  const synthSourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const synthGainRef = useRef<GainNode | null>(null);
   const lastLayoutSigRef = useRef<string>('');
   const liveLayoutInfoRef = useRef<RenderLayoutInfo | null>(null);
 
@@ -813,43 +818,135 @@ export const DesignPreview: React.FC<DesignPreviewProps> = ({
     onPauseForEdit,
   ]);
 
-  // Sync preview audio playback
-  useEffect(() => {
-    if (!project.audio.customAudioUrl || !project.audio.enabled || isPreviewMuted) {
-      if (previewAudioRef.current) {
-        previewAudioRef.current.pause();
+  const stopCustomAudio = useCallback(() => {
+    if (previewAudioRef.current) {
+      previewAudioRef.current.pause();
+    }
+  }, []);
+
+  const stopSynthAudio = useCallback(() => {
+    if (synthSourceRef.current) {
+      try {
+        synthSourceRef.current.stop();
+        synthSourceRef.current.disconnect();
+      } catch {
+        // ignore
       }
+      synthSourceRef.current = null;
+    }
+    synthGainRef.current = null;
+    if (synthCtxRef.current) {
+      try {
+        synthCtxRef.current.close();
+      } catch {
+        // ignore
+      }
+      synthCtxRef.current = null;
+    }
+  }, []);
+
+  // Sync preview audio playback (custom uploaded audio OR built-in ambient synth)
+  useEffect(() => {
+    const audioVolume = Math.max(0, Math.min(1, project.audio.volume ?? 0.7));
+    const audioLoop = project.audio.loop ?? true;
+
+    if (!isPlaying || !project.audio.enabled || isPreviewMuted) {
+      stopCustomAudio();
+      stopSynthAudio();
       return;
     }
 
-    if (!previewAudioRef.current) {
-      previewAudioRef.current = new Audio(project.audio.customAudioUrl);
-    } else if (previewAudioRef.current.src !== project.audio.customAudioUrl) {
-      previewAudioRef.current.src = project.audio.customAudioUrl;
-    }
+    if (project.audio.customAudioUrl) {
+      stopSynthAudio();
+      if (!previewAudioRef.current) {
+        previewAudioRef.current = new Audio(project.audio.customAudioUrl);
+      } else if (previewAudioRef.current.src !== project.audio.customAudioUrl) {
+        previewAudioRef.current.src = project.audio.customAudioUrl;
+      }
 
-    previewAudioRef.current.volume = Math.max(0, Math.min(1, project.audio.volume ?? 0.7));
-    previewAudioRef.current.loop = project.audio.loop ?? true;
-
-    if (isPlaying) {
+      previewAudioRef.current.volume = audioVolume;
+      previewAudioRef.current.loop = audioLoop;
       previewAudioRef.current.play().catch(() => {});
-    } else {
-      previewAudioRef.current.pause();
+
+      return () => {
+        stopCustomAudio();
+      };
     }
+
+    stopCustomAudio();
+    const track = project.audio.ambientTrack;
+    if (!track || track === 'none') {
+      stopSynthAudio();
+      return;
+    }
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const AudioContextClass =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext })
+            .webkitAudioContext;
+        const ctx = new AudioContextClass();
+        if (cancelled) {
+          ctx.close().catch(() => {});
+          return;
+        }
+        synthCtxRef.current = ctx;
+        if (ctx.state === 'suspended') {
+          await ctx.resume();
+        }
+        const buffer = await createLoopAudioBuffer(
+          ctx,
+          track,
+          Math.max(2, durationSec)
+        );
+        if (cancelled) {
+          ctx.close().catch(() => {});
+          return;
+        }
+        const source = ctx.createBufferSource();
+        source.buffer = buffer;
+        source.loop = audioLoop;
+        const gain = ctx.createGain();
+        gain.gain.value = audioVolume;
+        source.connect(gain);
+        gain.connect(ctx.destination);
+        source.start(0);
+        synthSourceRef.current = source;
+        synthGainRef.current = gain;
+      } catch {
+        // ignore Web Audio restriction
+      }
+    })();
 
     return () => {
-      if (previewAudioRef.current) {
-        previewAudioRef.current.pause();
-      }
+      cancelled = true;
+      stopSynthAudio();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     isPlaying,
     project.audio.customAudioUrl,
+    project.audio.ambientTrack,
     project.audio.enabled,
-    project.audio.volume,
     project.audio.loop,
     isPreviewMuted,
+    durationSec,
+    stopCustomAudio,
+    stopSynthAudio,
   ]);
+
+  // Live volume updates without restarting active audio preview
+  useEffect(() => {
+    const vol = Math.max(0, Math.min(1, project.audio.volume ?? 0.7));
+    if (previewAudioRef.current) {
+      previewAudioRef.current.volume = vol;
+    }
+    if (synthGainRef.current) {
+      synthGainRef.current.gain.value = vol;
+    }
+  }, [project.audio.volume]);
 
   // Sync background & sequence video play/pause AND paused scrubbing seeking
   useEffect(() => {
@@ -1503,18 +1600,12 @@ export const DesignPreview: React.FC<DesignPreviewProps> = ({
               Video Duration (2s – 60s):
             </span>
             <div className="flex items-center gap-1 bg-neutral-950 px-2 py-0.5 rounded border border-neutral-800">
-              <input
-                type="number"
+              <DurationNumberInput
+                value={durationSec}
                 min={2}
                 max={60}
-                value={Math.round(durationSec)}
-                onChange={(e) => {
-                  const val = Number(e.target.value);
-                  if (Number.isFinite(val) && onUpdateDuration) {
-                    onUpdateDuration(val);
-                  }
-                }}
-                aria-label="Custom video duration in seconds"
+                onCommit={(val) => onUpdateDuration && onUpdateDuration(val)}
+                ariaLabel="Custom video duration in seconds"
                 className="w-10 bg-transparent font-mono text-rose-400 font-bold text-[11px] text-right focus:outline-none tabular-nums"
               />
               <span className="font-mono text-neutral-400 text-[11px]">s</span>

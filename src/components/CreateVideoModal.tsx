@@ -11,6 +11,7 @@ import {
   Music,
   Clock,
 } from 'lucide-react';
+import { DurationNumberInput } from './DurationNumberInput';
 
 interface CreateVideoModalProps {
   isOpen: boolean;
@@ -174,15 +175,12 @@ export const CreateVideoModal: React.FC<CreateVideoModalProps> = ({
               </label>
               <div className="flex items-center gap-2">
                 <div className="flex items-center gap-1 bg-neutral-900 px-2 py-0.5 rounded border border-neutral-800">
-                  <input
-                    type="number"
+                  <DurationNumberInput
+                    value={project.durationSeconds}
                     min={2}
                     max={60}
-                    value={project.durationSeconds}
-                    onChange={(e) => {
-                      const val = Number(e.target.value);
-                      if (Number.isFinite(val)) onUpdateDuration(val);
-                    }}
+                    onCommit={onUpdateDuration}
+                    ariaLabel="Video duration in seconds"
                     className="w-10 bg-transparent text-xs font-mono font-bold text-rose-400 text-right focus:outline-none tabular-nums"
                   />
                   <span className="text-xs font-mono text-neutral-400">s</span>

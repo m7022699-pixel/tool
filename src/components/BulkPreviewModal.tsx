@@ -25,6 +25,7 @@ import {
   getActiveSequenceSlotsAtTime,
 } from '../utils/keyframeAnimation';
 import { createLoopAudioBuffer } from '../utils/audioGenerator';
+import { DurationNumberInput } from './DurationNumberInput';
 import {
   X,
   Play,
@@ -1577,22 +1578,16 @@ export const BulkPreviewModal: React.FC<BulkPreviewModalProps> = ({
                     </button>
                   )}
                   <div className="flex items-center gap-1 bg-neutral-900 border border-neutral-800 rounded-lg px-2 py-1">
-                    <input
-                      type="number"
+                    <DurationNumberInput
                       min={2}
                       max={60}
                       value={durationSec}
-                      onChange={(e) => {
-                        const val = Number(e.target.value);
-                        if (Number.isFinite(val)) {
-                          onUpdateItem(currentItem.id, {
-                            customDurationSeconds: Math.max(
-                              2,
-                              Math.min(60, Math.round(val))
-                            ),
-                          });
-                        }
-                      }}
+                      onCommit={(val) =>
+                        onUpdateItem(currentItem.id, {
+                          customDurationSeconds: val,
+                        })
+                      }
+                      ariaLabel="Custom video length in seconds"
                       className="w-10 bg-transparent text-xs font-mono font-bold text-rose-400 text-right focus:outline-none tabular-nums"
                     />
                     <span className="text-xs font-mono text-neutral-400">s</span>
