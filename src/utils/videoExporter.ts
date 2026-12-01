@@ -1,7 +1,18 @@
 import { Muxer, ArrayBufferTarget } from 'mp4-muxer';
 import { VideoProject, RenderProgress } from '../types';
-import { renderCanvasFrame, RenderableMedia } from './canvasRenderer';
+import {
+  computeFrameVisualSignature,
+  ephemeralVideoFrameSet,
+  renderCanvasFrame,
+  RenderableMedia,
+  renderStaticPanelBitmapForExport,
+} from './canvasRenderer';
 import { createLoopAudioBuffer } from './audioGenerator';
+import type {
+  RenderWorkerRequest,
+  RenderWorkerResponse,
+  SerializedAudioChunk,
+} from './renderWorker';
 
 export interface ExportResult {
   videoBlob: Blob;
@@ -17,6 +28,10 @@ const renderedAudioCache = new Map<
   string,
   { ch0: Float32Array; ch1: Float32Array }
 >();
+const encodedAudioCache = new Map<string, SerializedAudioChunk[]>();
+const encodedAudioPromiseCache = new Map<string, Promise<SerializedAudioChunk[]>>();
+const decodedImgCache = new Map<string, HTMLImageElement>();
+let nextWorkerJobId = 1;
 
 function setBoundedCache<T>(map: Map<string, T>, key: string, val: T, max = 4) {
   if (map.has(key)) map.delete(key);
@@ -25,6 +40,78 @@ function setBoundedCache<T>(map: Map<string, T>, key: string, val: T, max = 4) {
     const oldest = map.keys().next().value;
     if (oldest !== undefined) map.delete(oldest);
   }
+}
+
+async function loadCachedImageElement(url: string): Promise<HTMLImageElement | null> {
+  const hit = decodedImgCache.get(url);
+  if (hit && hit.complete && hit.naturalWidth > 0) {
+    decodedImgCache.delete(url);
+    decodedImgCache.set(url, hit);
+    return hit;
+  }
+
+  const isRemote = url.startsWith('http://') || url.startsWith('https://');
+  const loaded = await new Promise<HTMLImageElement | null>((resolve) => {
+    const imgEl = new Image();
+    const timer = window.setTimeout(
+      () => resolve(imgEl.naturalWidth > 0 ? imgEl : null),
+      6000
+    );
+    if (isRemote) imgEl.crossOrigin = 'anonymous';
+    imgEl.onload = async () => {
+      window.clearTimeout(timer);
+      try {
+        if (typeof imgEl.decode === 'function') {
+          await imgEl.decode();
+        }
+      } catch {
+        // ignore decode fallback
+      }
+      resolve(imgEl);
+    };
+    imgEl.onerror = () => {
+      window.clearTimeout(timer);
+      resolve(null);
+    };
+    imgEl.src = url;
+  });
+
+  if (loaded && loaded.naturalWidth > 0) {
+    setBoundedCache(decodedImgCache, url, loaded, 24);
+  }
+  return loaded;
+}
+
+function createFastYield(): { yieldNow: () => Promise<void>; dispose: () => void } {
+  if (typeof MessageChannel !== 'undefined') {
+    const channel = new MessageChannel();
+    let resolver: (() => void) | null = null;
+    channel.port1.onmessage = () => {
+      const fn = resolver;
+      resolver = null;
+      if (fn) fn();
+    };
+    return {
+      yieldNow: () =>
+        new Promise<void>((resolve) => {
+          resolver = resolve;
+          channel.port2.postMessage(null);
+        }),
+      dispose: () => {
+        resolver = null;
+        try {
+          channel.port1.close();
+          channel.port2.close();
+        } catch {
+          // ignore
+        }
+      },
+    };
+  }
+  return {
+    yieldNow: () => new Promise<void>((resolve) => window.setTimeout(resolve, 0)),
+    dispose: () => {},
+  };
 }
 
 export class VideoRendererEngine {
@@ -55,7 +142,7 @@ export class VideoRendererEngine {
       // ignore
     }
 
-    const prepareVideoForExport = async (v: HTMLVideoElement) => {
+    const prepareVideoForExport = async (v: HTMLVideoElement, startPlayback: boolean = false) => {
       v.muted = true;
       v.loop = true;
       v.playsInline = true;
@@ -92,23 +179,39 @@ export class VideoRendererEngine {
       } catch {
         // ignore seek error before metadata
       }
-      try {
-        await v.play();
-      } catch {
-        // ignore autoplay restrictions
+      if (startPlayback) {
+        try {
+          await v.play();
+        } catch {
+          // ignore autoplay restrictions
+        }
+      } else {
+        try {
+          v.pause();
+        } catch {
+          // ignore
+        }
       }
     };
 
-    const seekVideoFrame = async (v: HTMLVideoElement, timeSec: number) => {
-      if (!Number.isFinite(v.duration) || v.duration <= 0) return;
-      v.pause();
+    const seekVideoFrame = async (
+      v: HTMLVideoElement,
+      timeSec: number,
+      fpsHint: number = 24
+    ): Promise<number> => {
+      if (!Number.isFinite(v.duration) || v.duration <= 0) return 0;
+      if (!v.paused) v.pause();
       const target = Math.max(0, Math.min(v.duration - 0.02, timeSec % v.duration));
-      if (Math.abs(v.currentTime - target) < 0.015 && v.readyState >= 2) return;
+      // Limit video seek flushes to ~15Hz to cut expensive HTMLVideoElement keyframe seeks dramatically
+      const tolerance = fpsHint >= 16 ? 0.064 : Math.max(0.014, 0.48 / Math.max(10, fpsHint));
+      if (Math.abs(v.currentTime - target) < tolerance && v.readyState >= 2) {
+        return Math.round(v.currentTime * 15);
+      }
       await new Promise<void>((resolve) => {
         const timer = window.setTimeout(() => {
           v.removeEventListener('seeked', onSeeked);
           resolve();
-        }, 350);
+        }, 300);
         const onSeeked = () => {
           window.clearTimeout(timer);
           v.removeEventListener('seeked', onSeeked);
@@ -123,6 +226,7 @@ export class VideoRendererEngine {
           resolve();
         }
       });
+      return Math.round(target * 15);
     };
 
     const ownedVideos: HTMLVideoElement[] = [];
@@ -193,164 +297,108 @@ export class VideoRendererEngine {
     };
 
     try {
-      // 1. Load background media
-      let resolvedBgMedia = img;
-      if (!resolvedBgMedia && project.mediaUrl) {
-        const isRemoteBg =
-          project.mediaUrl.startsWith('http://') ||
-          project.mediaUrl.startsWith('https://');
-        if (project.mediaType === 'video') {
-          resolvedBgMedia = await new Promise<HTMLVideoElement | null>((resolve) => {
-            const v = document.createElement('video');
-            const timer = window.setTimeout(
-              () => resolve(v.readyState >= 2 ? v : null),
-              6000
-            );
-            if (isRemoteBg) v.crossOrigin = 'anonymous';
-            v.preload = 'auto';
-            v.muted = true;
-            v.loop = true;
-            v.playsInline = true;
-            v.onloadeddata = () => {
-              window.clearTimeout(timer);
-              resolve(v);
-            };
-            v.onerror = () => {
-              window.clearTimeout(timer);
-              resolve(null);
-            };
-            v.src = project.mediaUrl;
-            v.load();
-          });
-          if (resolvedBgMedia instanceof HTMLVideoElement) {
-            ownedVideos.push(resolvedBgMedia);
-          }
-        } else {
-          resolvedBgMedia = await new Promise<HTMLImageElement | null>((resolve) => {
-            const bImg = new Image();
-            const timer = window.setTimeout(
-              () => resolve(bImg.naturalWidth > 0 ? bImg : null),
-              6000
-            );
-            if (isRemoteBg) bImg.crossOrigin = 'anonymous';
-            bImg.onload = () => {
-              window.clearTimeout(timer);
-              resolve(bImg);
-            };
-            bImg.onerror = () => {
-              window.clearTimeout(timer);
-              resolve(null);
-            };
-            bImg.src = project.mediaUrl;
-          });
+      const loadVideoElement = async (url: string): Promise<HTMLVideoElement | null> => {
+        const isRemote = url.startsWith('http://') || url.startsWith('https://');
+        const el = await new Promise<HTMLVideoElement | null>((resolve) => {
+          const v = document.createElement('video');
+          const timer = window.setTimeout(
+            () => resolve(v.readyState >= 2 ? v : null),
+            6000
+          );
+          if (isRemote) v.crossOrigin = 'anonymous';
+          v.preload = 'auto';
+          v.muted = true;
+          v.loop = true;
+          v.playsInline = true;
+          v.onloadeddata = () => {
+            window.clearTimeout(timer);
+            resolve(v);
+          };
+          v.onerror = () => {
+            window.clearTimeout(timer);
+            resolve(null);
+          };
+          v.src = url;
+          v.load();
+        });
+        if (el instanceof HTMLVideoElement) {
+          ownedVideos.push(el);
         }
-      }
+        return el;
+      };
 
-      if (resolvedBgMedia instanceof HTMLVideoElement) {
-        await prepareVideoForExport(resolvedBgMedia);
-      } else if (
-        resolvedBgMedia instanceof HTMLImageElement &&
-        !resolvedBgMedia.complete
-      ) {
-        const bgImgEl = resolvedBgMedia;
+      const ensureImageReady = async (imgEl: HTMLImageElement) => {
+        if (imgEl.complete) return;
         await new Promise<void>((resolve) => {
           const timer = window.setTimeout(resolve, 4000);
-          bgImgEl.onload = () => {
+          imgEl.onload = () => {
             window.clearTimeout(timer);
             resolve();
           };
-          bgImgEl.onerror = () => {
+          imgEl.onerror = () => {
             window.clearTimeout(timer);
             resolve();
           };
         });
-      }
+      };
 
-      // 2. Load sequence slot media
-      const resolvedOverlays: Record<string, HTMLImageElement | HTMLVideoElement> = {};
-      for (const slot of project.imageSequence || []) {
-        if (!slot.url || !slot.visible) continue;
+      // 1 & 2. Load background media + sequence slots in parallel (using decoded image cache)
+      const activeSlots = (project.imageSequence || []).filter(
+        (s) => s.visible && !!s.url
+      );
 
+      const bgPromise = (async (): Promise<HTMLImageElement | HTMLVideoElement | null> => {
+        let media = img;
+        if (!media && project.mediaUrl) {
+          media =
+            project.mediaType === 'video'
+              ? await loadVideoElement(project.mediaUrl)
+              : await loadCachedImageElement(project.mediaUrl);
+        }
+        if (media instanceof HTMLVideoElement) {
+          await prepareVideoForExport(media);
+        } else if (media instanceof HTMLImageElement) {
+          await ensureImageReady(media);
+        }
+        return media;
+      })();
+
+      const slotPromises = activeSlots.map(async (slot) => {
         let el: HTMLImageElement | HTMLVideoElement | null =
           overlayElements[slot.id] || null;
-
         if (!el) {
-          const isRemoteSlot =
-            slot.url.startsWith('http://') || slot.url.startsWith('https://');
-          if (slot.type === 'video') {
-            el = await new Promise<HTMLVideoElement | null>((resolve) => {
-              const v = document.createElement('video');
-              const timer = window.setTimeout(
-                () => resolve(v.readyState >= 2 ? v : null),
-                6000
-              );
-              if (isRemoteSlot) v.crossOrigin = 'anonymous';
-              v.preload = 'auto';
-              v.muted = true;
-              v.loop = true;
-              v.playsInline = true;
-              v.onloadeddata = () => {
-                window.clearTimeout(timer);
-                resolve(v);
-              };
-              v.onerror = () => {
-                window.clearTimeout(timer);
-                resolve(null);
-              };
-              v.src = slot.url;
-              v.load();
-            });
-            if (el instanceof HTMLVideoElement) {
-              ownedVideos.push(el);
-            }
-          } else {
-            el = await new Promise<HTMLImageElement | null>((resolve) => {
-              const oImg = new Image();
-              const timer = window.setTimeout(
-                () => resolve(oImg.naturalWidth > 0 ? oImg : null),
-                6000
-              );
-              if (isRemoteSlot) oImg.crossOrigin = 'anonymous';
-              oImg.onload = async () => {
-                window.clearTimeout(timer);
-                try {
-                  if (typeof oImg.decode === 'function') {
-                    await oImg.decode();
-                  }
-                } catch {
-                  // ignore decode fallback
-                }
-                resolve(oImg);
-              };
-              oImg.onerror = () => {
-                window.clearTimeout(timer);
-                resolve(null);
-              };
-              oImg.src = slot.url;
-            });
-          }
-        } else if (el instanceof HTMLImageElement && !el.complete) {
-          const imgEl = el;
-          await new Promise<void>((resolve) => {
-            const timer = window.setTimeout(resolve, 4000);
-            imgEl.onload = () => {
-              window.clearTimeout(timer);
-              resolve();
-            };
-            imgEl.onerror = () => {
-              window.clearTimeout(timer);
-              resolve();
-            };
-          });
+          el =
+            slot.type === 'video'
+              ? await loadVideoElement(slot.url)
+              : await loadCachedImageElement(slot.url);
+        } else if (el instanceof HTMLImageElement) {
+          await ensureImageReady(el);
         }
-
         if (el instanceof HTMLVideoElement) {
           await prepareVideoForExport(el);
         }
+        return { id: slot.id, el };
+      });
 
-        if (el) {
-          resolvedOverlays[slot.id] = el;
-        }
+      const logoUrl =
+        project.activeTemplate === 'template-2'
+          ? project.template2.branding.logoDataUrl
+          : project.branding.logoDataUrl;
+      const logoPromise: Promise<HTMLImageElement | null> = logoImg
+        ? ensureImageReady(logoImg).then(() => logoImg)
+        : logoUrl
+        ? loadCachedImageElement(logoUrl)
+        : Promise.resolve(null);
+
+      const [resolvedBgMedia, resolvedSlotEntries, resolvedLogoImg] = await Promise.all([
+        bgPromise,
+        Promise.all(slotPromises),
+        logoPromise,
+      ]);
+
+      const resolvedOverlays: Record<string, HTMLImageElement | HTMLVideoElement> = {};
+      for (const item of resolvedSlotEntries) {
+        if (item.el) resolvedOverlays[item.id] = item.el;
       }
 
       const width = project.resolution === '1080p' ? 1080 : 720;
@@ -358,22 +406,38 @@ export class VideoRendererEngine {
       const fps = project.fps || 24;
       const duration = Math.max(2, Math.min(60, project.durationSeconds || 8.0));
       const totalFrames = Math.round(duration * fps);
-      const bitrate = project.resolution === '1080p' ? 4_500_000 : 2_400_000;
-      const maxImageDim = project.resolution === '1080p' ? 1620 : 1080;
+      const bitrate = project.resolution === '1080p' ? 3_200_000 : 1_600_000;
+      const maxBgDim = project.resolution === '1080p' ? 1600 : 1080;
+      const maxOverlayDim = project.resolution === '1080p' ? 1200 : 820;
 
-      // Pre-decode & target-size static photos once into GPU-ready ImageBitmaps
-      const optimizedBgMedia: RenderableMedia | null =
-        resolvedBgMedia instanceof HTMLImageElement
-          ? await optimizeStaticImage(resolvedBgMedia, maxImageDim)
-          : resolvedBgMedia;
+      // Pre-decode & target-size static photos once into GPU-ready ImageBitmaps (in parallel)
+      const buildOptimizedMedia = async (): Promise<{
+        bg: RenderableMedia | null;
+        overlays: Record<string, RenderableMedia>;
+      }> => {
+        const [optBg, optPairs] = await Promise.all([
+          resolvedBgMedia instanceof HTMLImageElement
+            ? optimizeStaticImage(resolvedBgMedia, maxBgDim)
+            : Promise.resolve(resolvedBgMedia),
+          Promise.all(
+            Object.entries(resolvedOverlays).map(async ([slotId, el]) => [
+              slotId,
+              el instanceof HTMLImageElement
+                ? await optimizeStaticImage(el, maxOverlayDim)
+                : el,
+            ] as const)
+          ),
+        ]);
+        const optOverlays: Record<string, RenderableMedia> = {};
+        for (const [slotId, mediaEl] of optPairs) {
+          optOverlays[slotId] = mediaEl;
+        }
+        return { bg: optBg, overlays: optOverlays };
+      };
 
-      const optimizedOverlays: Record<string, RenderableMedia> = {};
-      for (const [slotId, el] of Object.entries(resolvedOverlays)) {
-        optimizedOverlays[slotId] =
-          el instanceof HTMLImageElement
-            ? await optimizeStaticImage(el, maxImageDim)
-            : el;
-      }
+      const initialOptimized = await buildOptimizedMedia();
+      let optimizedBgMedia: RenderableMedia | null = initialOptimized.bg;
+      let optimizedOverlays: Record<string, RenderableMedia> = initialOptimized.overlays;
 
       if (signal.aborted) {
         throw new Error('Rendering cancelled by user');
@@ -397,35 +461,380 @@ export class VideoRendererEngine {
         }
       }
 
+      // Check AAC AudioEncoder support + shared audio encoding helper
+      let useAudioTrack = false;
+      const audioSampleRate = 48000;
+      const audioConfig: AudioEncoderConfig = {
+        codec: 'mp4a.40.2',
+        sampleRate: audioSampleRate,
+        numberOfChannels: 2,
+        bitrate: 128_000,
+      };
+      if (
+        typeof AudioEncoder !== 'undefined' &&
+        typeof AudioData !== 'undefined'
+      ) {
+        try {
+          const aSup = await AudioEncoder.isConfigSupported(audioConfig);
+          useAudioTrack = !!aSup.supported;
+        } catch {
+          useAudioTrack = false;
+        }
+      }
+
+      const ensureEncodedAudioChunks = async (): Promise<SerializedAudioChunk[]> => {
+        if (!useAudioTrack) return [];
+        const wantsAudio =
+          project.audio.enabled &&
+          (!!cachedAudioArrayBuffer ||
+            (!!project.audio.ambientTrack && project.audio.ambientTrack !== 'none'));
+        const audioCacheKey = wantsAudio
+          ? `${project.audio.customAudioUrl || project.audio.ambientTrack}_${duration}_${
+              project.audio.volume ?? 0.7
+            }_${project.audio.loop ?? true}_${audioSampleRate}`
+          : `silent_${duration}_${audioSampleRate}`;
+
+        const cached = encodedAudioCache.get(audioCacheKey);
+        if (cached && cached.length > 0) return cached;
+
+        const inFlight = encodedAudioPromiseCache.get(audioCacheKey);
+        if (inFlight) return inFlight;
+
+        const encodePromise = (async (): Promise<SerializedAudioChunk[]> => {
+          const capturedChunks: SerializedAudioChunk[] = [];
+          const aEnc = new AudioEncoder({
+            output: (chunk, meta) => {
+              const raw = new Uint8Array(chunk.byteLength);
+              chunk.copyTo(raw);
+              capturedChunks.push({
+                data: raw.buffer,
+                type: chunk.type,
+                timestamp: chunk.timestamp,
+                duration: chunk.duration ?? 0,
+                meta,
+              });
+            },
+            error: (err) => {
+              console.warn('AudioEncoder warning:', err);
+            },
+          });
+
+          try {
+            aEnc.configure(audioConfig);
+            const totalAudioSamples = Math.round(duration * audioSampleRate);
+            let ch0: Float32Array | null = null;
+            let ch1: Float32Array | null = null;
+
+            if (wantsAudio) {
+              const rawAudioKey = `${project.audio.customAudioUrl || project.audio.ambientTrack}_${duration}_${
+                project.audio.volume ?? 0.7
+              }_${project.audio.loop ?? true}`;
+              const cachedRendered = renderedAudioCache.get(rawAudioKey);
+              if (cachedRendered) {
+                ch0 = cachedRendered.ch0;
+                ch1 = cachedRendered.ch1;
+              } else {
+                try {
+                  const offlineCtx = new OfflineAudioContext(
+                    2,
+                    totalAudioSamples,
+                    audioSampleRate
+                  );
+                  let sourceBuffer: AudioBuffer | null = null;
+                  if (cachedAudioArrayBuffer) {
+                    sourceBuffer = await offlineCtx.decodeAudioData(
+                      cachedAudioArrayBuffer.slice(0)
+                    );
+                  } else if (
+                    project.audio.ambientTrack &&
+                    project.audio.ambientTrack !== 'none'
+                  ) {
+                    sourceBuffer = await createLoopAudioBuffer(
+                      offlineCtx,
+                      project.audio.ambientTrack,
+                      duration
+                    );
+                  }
+
+                  if (sourceBuffer) {
+                    const src = offlineCtx.createBufferSource();
+                    src.buffer = sourceBuffer;
+                    src.loop = project.audio.loop ?? true;
+                    const gain = offlineCtx.createGain();
+                    gain.gain.value = project.audio.volume ?? 0.7;
+                    src.connect(gain);
+                    gain.connect(offlineCtx.destination);
+                    src.start(0);
+                    const renderedBuffer = await offlineCtx.startRendering();
+                    ch0 = renderedBuffer.getChannelData(0);
+                    ch1 =
+                      renderedBuffer.numberOfChannels > 1
+                        ? renderedBuffer.getChannelData(1)
+                        : ch0;
+                    setBoundedCache(renderedAudioCache, rawAudioKey, {
+                      ch0,
+                      ch1,
+                    });
+                  }
+                } catch (decodeErr) {
+                  console.warn(
+                    'Could not decode audio track, rendering silent audio:',
+                    decodeErr
+                  );
+                }
+              }
+            }
+
+            const chunkFrames = 8192;
+            const reusableSilence = new Float32Array(chunkFrames * 2);
+
+            for (let offset = 0; offset < totalAudioSamples; offset += chunkFrames) {
+              if (signal.aborted) {
+                throw new Error('Rendering cancelled by user');
+              }
+              const count = Math.min(chunkFrames, totalAudioSamples - offset);
+              let planar: Float32Array<ArrayBuffer>;
+              if (ch0 && ch1) {
+                planar = new Float32Array(count * 2);
+                planar.set(ch0.subarray(offset, offset + count), 0);
+                planar.set(ch1.subarray(offset, offset + count), count);
+              } else {
+                planar =
+                  count === chunkFrames
+                    ? reusableSilence
+                    : new Float32Array(count * 2);
+              }
+
+              const audioData = new AudioData({
+                format: 'f32-planar',
+                sampleRate: audioSampleRate,
+                numberOfFrames: count,
+                numberOfChannels: 2,
+                timestamp: Math.round((offset / audioSampleRate) * 1_000_000),
+                data: planar,
+              });
+              aEnc.encode(audioData);
+              audioData.close();
+            }
+            await aEnc.flush();
+            if (capturedChunks.length > 0) {
+              setBoundedCache(encodedAudioCache, audioCacheKey, capturedChunks);
+            }
+            return capturedChunks;
+          } finally {
+            try {
+              if (aEnc.state !== 'closed') aEnc.close();
+            } catch {
+              // ignore
+            }
+          }
+        })();
+
+        encodedAudioPromiseCache.set(audioCacheKey, encodePromise);
+        try {
+          return await encodePromise;
+        } finally {
+          encodedAudioPromiseCache.delete(audioCacheKey);
+        }
+      };
+
       // Detect whether any visual layer animates frame-by-frame so completely static scenes reuse frame 0 canvas
-      const visibleSeqSlots = (project.imageSequence || []).filter(
-        (s) => s.visible && !!s.url
-      );
       const hasVideoElement =
         optimizedBgMedia instanceof HTMLVideoElement ||
         Object.values(optimizedOverlays).some((el) => el instanceof HTMLVideoElement);
       const isTemplate2 = project.activeTemplate === 'template-2';
-      const hasDynamicScene =
-        hasVideoElement ||
-        visibleSeqSlots.length > 1 ||
-        visibleSeqSlots.some((s) => (s.keyframes?.length || 0) > 1) ||
-        (isTemplate2
-          ? (project.template2.lowerMedia.bgMotionType &&
-              project.template2.lowerMedia.bgMotionType !== 'static') ||
-            (project.template2.lowerMedia.bgTrack?.keyframes?.length || 0) > 1 ||
-            (project.template2.panelTransform?.keyframes?.length || 0) > 1 ||
-            (project.template2.brandingTransform?.keyframes?.length || 0) > 1 ||
-            (project.template2.textTransform?.keyframes?.length || 0) > 1
-          : (project.adjust.motionType && project.adjust.motionType !== 'static') ||
-            (project.adjust.bgTrack?.keyframes?.length || 0) > 1 ||
-            (project.panelTransform?.keyframes?.length || 0) > 1 ||
-            (project.brandingTransform?.keyframes?.length || 0) > 1 ||
-            (project.textTransform?.keyframes?.length || 0) > 1);
+      const isPanelStatic = isTemplate2
+        ? !(project.template2.panelTransform?.keyframes?.length) &&
+          !(project.template2.brandingTransform?.keyframes?.length) &&
+          !(project.template2.textTransform?.keyframes?.length)
+        : !(project.panelTransform?.keyframes?.length) &&
+          !(project.brandingTransform?.keyframes?.length) &&
+          !(project.textTransform?.keyframes?.length);
 
       // =========================================================================
-      // PRIMARY PATH: WebCodecs (VideoEncoder + AudioEncoder) + mp4-muxer
-      // Guarantees exact frame-accurate duration (e.g. 16.000s), zero drops,
-      // background-tab safety, and fast YouTube-ready MP4.
+      // FASTEST PATH: Dedicated Off-Main-Thread Web Worker (True Multi-Core)
+      // Pre-renders static panel with loaded fonts, transfers ImageBitmaps zero-copy,
+      // runs OffscreenCanvas + Frame-Delta Deduplication + VideoEncoder off main thread.
+      // =========================================================================
+      const canUseWorkerFastPath =
+        !hasVideoElement &&
+        isPanelStatic &&
+        typeof Worker !== 'undefined' &&
+        typeof OffscreenCanvas !== 'undefined' &&
+        typeof VideoEncoder !== 'undefined' &&
+        typeof VideoFrame !== 'undefined' &&
+        (optimizedBgMedia === null || optimizedBgMedia instanceof ImageBitmap) &&
+        Object.values(optimizedOverlays).every((el) => el instanceof ImageBitmap);
+
+      if (canUseWorkerFastPath) {
+        let bitmapsTransferred = false;
+        try {
+          const [preRenderedPanelBitmap, sharedAudioChunks] = await Promise.all([
+            renderStaticPanelBitmapForExport(project, resolvedLogoImg, width, height),
+            ensureEncodedAudioChunks().catch(() => [] as SerializedAudioChunk[]),
+          ]);
+
+          if (signal.aborted) {
+            preRenderedPanelBitmap?.close();
+            throw new Error('Rendering cancelled by user');
+          }
+
+          if (preRenderedPanelBitmap) {
+            const jobId = nextWorkerJobId++;
+            const overlayBitmaps: Record<string, ImageBitmap> = {};
+            const transferList: Transferable[] = [preRenderedPanelBitmap];
+
+            let bgBmp: ImageBitmap | null = null;
+            if (optimizedBgMedia instanceof ImageBitmap) {
+              bgBmp = optimizedBgMedia;
+              transferList.push(bgBmp);
+              const idx = ownedBitmaps.indexOf(bgBmp);
+              if (idx !== -1) ownedBitmaps.splice(idx, 1);
+            }
+
+            for (const [sid, el] of Object.entries(optimizedOverlays)) {
+              if (el instanceof ImageBitmap) {
+                overlayBitmaps[sid] = el;
+                transferList.push(el);
+                const idx = ownedBitmaps.indexOf(el);
+                if (idx !== -1) ownedBitmaps.splice(idx, 1);
+              }
+            }
+
+            // Copy AAC audio ArrayBuffers (~300KB for 30s) so shared encodedAudioCache stays intact
+            const workerAudioChunks: SerializedAudioChunk[] = sharedAudioChunks.map((c) => {
+              const cloned = c.data.slice(0);
+              transferList.push(cloned);
+              return {
+                data: cloned,
+                type: c.type,
+                timestamp: c.timestamp,
+                duration: c.duration,
+                meta: c.meta,
+              };
+            });
+
+            const workerResult = await new Promise<ExportResult>((resolve, reject) => {
+              const worker = new Worker(
+                new URL('./renderWorker.ts', import.meta.url),
+                { type: 'module' }
+              );
+              let settled = false;
+
+              const cleanupWorker = () => {
+                signal.removeEventListener('abort', onAbort);
+                try {
+                  worker.terminate();
+                } catch {
+                  // ignore
+                }
+              };
+
+              const onAbort = () => {
+                if (settled) return;
+                settled = true;
+                cleanupWorker();
+                reject(new Error('Rendering cancelled by user'));
+              };
+
+              if (signal.aborted) {
+                onAbort();
+                return;
+              }
+              signal.addEventListener('abort', onAbort);
+
+              worker.onmessage = (ev: MessageEvent<RenderWorkerResponse>) => {
+                const msg = ev.data;
+                if (!msg || msg.jobId !== jobId) return;
+
+                if (msg.type === 'progress') {
+                  onProgress({
+                    isRendering: true,
+                    currentFrame: msg.currentFrame,
+                    totalFrames: msg.totalFrames,
+                    progressPercent: msg.progressPercent,
+                    timeRemainingSec: msg.timeRemainingSec,
+                  });
+                } else if (msg.type === 'done') {
+                  if (settled) return;
+                  settled = true;
+                  cleanupWorker();
+
+                  const videoBlob = new Blob([msg.mp4Buffer], { type: 'video/mp4' });
+                  const videoUrl = URL.createObjectURL(videoBlob);
+                  const posterUrl = URL.createObjectURL(msg.posterBlob);
+
+                  onProgress({
+                    isRendering: true,
+                    currentFrame: totalFrames,
+                    totalFrames,
+                    progressPercent: 100,
+                    timeRemainingSec: 0,
+                  });
+
+                  resolve({
+                    videoBlob,
+                    videoUrl,
+                    posterBlob: msg.posterBlob,
+                    posterUrl,
+                    mimeType: 'video/mp4',
+                    durationSec: msg.durationSec,
+                  });
+                } else if (msg.type === 'error') {
+                  if (settled) return;
+                  settled = true;
+                  cleanupWorker();
+                  reject(new Error(msg.message));
+                }
+              };
+
+              worker.onerror = (err) => {
+                if (settled) return;
+                settled = true;
+                cleanupWorker();
+                reject(new Error(err.message || 'Render worker failed'));
+              };
+
+              const req: RenderWorkerRequest = {
+                type: 'render',
+                jobId,
+                project,
+                width,
+                height,
+                fps,
+                duration,
+                bitrate,
+                bgBitmap: bgBmp,
+                overlayBitmaps,
+                preRenderedPanelBitmap,
+                logoBitmap: null,
+                useAudioTrack,
+                audioSampleRate,
+                audioChunks: workerAudioChunks,
+              };
+              bitmapsTransferred = true;
+              worker.postMessage(req, transferList);
+            });
+
+            return workerResult;
+          }
+        } catch (workerErr) {
+          if (signal.aborted) throw workerErr;
+          const wMsg = workerErr instanceof Error ? workerErr.message : String(workerErr);
+          if (wMsg.toLowerCase().includes('cancelled')) throw workerErr;
+          console.warn('Worker render fallback to main thread:', wMsg);
+          if (bitmapsTransferred) {
+            // Re-create ImageBitmaps for main-thread fallback since transferList detached the originals
+            const rebuilt = await buildOptimizedMedia();
+            optimizedBgMedia = rebuilt.bg;
+            optimizedOverlays = rebuilt.overlays;
+          }
+        }
+      }
+
+      // =========================================================================
+      // PRIMARY MAIN-THREAD PATH (for <video> clips or animated panel keyframes)
+      // WebCodecs + mp4-muxer with video-loop bitmap cache & frame deduplication
       // =========================================================================
       const renderWithWebCodecsMp4 = async (
         preferSoftware: boolean
@@ -438,16 +847,16 @@ export class VideoRendererEngine {
         }
 
         const hwModes: HardwareAcceleration[] = preferSoftware
-          ? ['prefer-software']
+          ? ['prefer-software', 'no-preference']
           : ['prefer-hardware', 'no-preference'];
 
         let supportedVideoConfig: VideoEncoderConfig | null = null;
 
         outer: for (const hw of hwModes) {
-          // Baseline (avc1.42002a) is ~40% faster in CPU OpenH264; Main (4d002a) / High (64002a) run fast on HW
+          // Hardware GPUs natively accelerate Main/High; CPU OpenH264 encodes Baseline ~40% faster
           const codecsForHw =
             hw === 'prefer-hardware'
-              ? ['avc1.4d002a', 'avc1.42002a', 'avc1.64002a', 'avc1.42001f']
+              ? ['avc1.4d002a', 'avc1.64002a', 'avc1.42002a', 'avc1.42001f']
               : ['avc1.42002a', 'avc1.4d002a', 'avc1.64002a', 'avc1.42001f'];
           for (const latency of ['realtime', undefined] as const) {
             for (const bMode of ['variable', undefined] as const) {
@@ -501,34 +910,52 @@ export class VideoRendererEngine {
           }
         }
 
-        const renderCanvas = document.createElement('canvas');
-        renderCanvas.width = width;
-        renderCanvas.height = height;
+        const useOffscreen = typeof OffscreenCanvas !== 'undefined';
+        const renderCanvas: HTMLCanvasElement | OffscreenCanvas = useOffscreen
+          ? new OffscreenCanvas(width, height)
+          : document.createElement('canvas');
+        if (!useOffscreen) {
+          renderCanvas.width = width;
+          renderCanvas.height = height;
+        }
         // Initialize opaque 2D context once to avoid alpha-channel readback overhead per VideoFrame
         renderCanvas.getContext('2d', { alpha: false });
 
-        // Render frame 0 for poster image
+        // Render frame 0 for poster image (seek any video layers in parallel)
+        const seekFrame0: Promise<number>[] = [];
         if (optimizedBgMedia instanceof HTMLVideoElement) {
-          await seekVideoFrame(optimizedBgMedia, 0);
+          seekFrame0.push(seekVideoFrame(optimizedBgMedia, 0, fps));
         }
         for (const el of Object.values(optimizedOverlays)) {
           if (el instanceof HTMLVideoElement) {
-            await seekVideoFrame(el, 0);
+            seekFrame0.push(seekVideoFrame(el, 0, fps));
           }
+        }
+        if (seekFrame0.length > 0) {
+          await Promise.all(seekFrame0);
         }
         renderCanvasFrame(
           renderCanvas,
           project,
           optimizedBgMedia,
           0,
-          logoImg,
+          resolvedLogoImg,
           optimizedOverlays,
           false
         );
 
-        const posterBlob = await new Promise<Blob>((resolve) => {
-          renderCanvas.toBlob((b) => resolve(b || new Blob()), 'image/jpeg', 0.82);
-        });
+        const posterBlob = await (async (): Promise<Blob> => {
+          if (typeof OffscreenCanvas !== 'undefined' && renderCanvas instanceof OffscreenCanvas) {
+            return renderCanvas.convertToBlob({ type: 'image/jpeg', quality: 0.78 });
+          }
+          return new Promise<Blob>((resolve) => {
+            (renderCanvas as HTMLCanvasElement).toBlob(
+              (b) => resolve(b || new Blob()),
+              'image/jpeg',
+              0.78
+            );
+          });
+        })();
         const posterUrl = URL.createObjectURL(posterBlob);
 
         const target = new ArrayBufferTarget();
@@ -569,7 +996,7 @@ export class VideoRendererEngine {
           },
         });
         videoEncoder.ondequeue = () => {
-          if (dequeueResolver && videoEncoder.encodeQueueSize <= 10) {
+          if (dequeueResolver && videoEncoder.encodeQueueSize <= 28) {
             const fn = dequeueResolver;
             dequeueResolver = null;
             fn();
@@ -577,142 +1004,90 @@ export class VideoRendererEngine {
         };
         videoEncoder.configure(supportedVideoConfig);
 
-        let audioEncoder: AudioEncoder | null = null;
-        if (useAudioTrack) {
-          audioEncoder = new AudioEncoder({
-            output: (chunk, meta) => {
-              muxer.addAudioChunk(chunk, meta);
-            },
-            error: (err) => {
-              console.warn('AudioEncoder warning:', err);
-            },
-          });
-          audioEncoder.configure(audioConfig);
-        }
+        const fastYield = createFastYield();
+        const videoLoopBitmaps = new Map<string, ImageBitmap>();
+        let cachedSourceFrame: VideoFrame | null = null;
 
         const cleanupWebCodecs = () => {
           dequeueResolver = null;
+          fastYield.dispose();
+          if (cachedSourceFrame) {
+            try {
+              cachedSourceFrame.close();
+            } catch {
+              // ignore
+            }
+            cachedSourceFrame = null;
+          }
+          videoLoopBitmaps.forEach((bmp) => {
+            try {
+              bmp.close();
+            } catch {
+              // ignore
+            }
+          });
+          videoLoopBitmaps.clear();
           try {
             if (videoEncoder.state !== 'closed') videoEncoder.close();
           } catch {
             // ignore
           }
-          if (audioEncoder) {
-            try {
-              if (audioEncoder.state !== 'closed') audioEncoder.close();
-            } catch {
-              // ignore
-            }
-          }
           renderCanvas.width = 0;
           renderCanvas.height = 0;
         };
 
-        try {
-          // Encode exact duration-matched audio track (music or silent track) first in fast 8192-sample batches
-          if (audioEncoder) {
+        const resolveVideoFrameForTime = async (
+          v: HTMLVideoElement,
+          keyPrefix: string,
+          timeSec: number,
+          maxDim: number
+        ): Promise<{ media: RenderableMedia; bucket: number }> => {
+          const vDur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
+          if (vDur <= 0) return { media: v, bucket: 0 };
+          const loopedTime = timeSec % vDur;
+          const bucket = Math.round(loopedTime * 15);
+          const cacheKey = `${keyPrefix}_${bucket}`;
+          const cachedBmp = videoLoopBitmaps.get(cacheKey);
+          if (cachedBmp) {
+            return { media: cachedBmp, bucket };
+          }
+          await seekVideoFrame(v, timeSec, fps);
+          // Cache decoded video loop frames when video repeats across a longer timeline
+          if (duration > vDur * 1.15 && videoLoopBitmaps.size < 140 && typeof createImageBitmap === 'function') {
             try {
-              const totalAudioSamples = Math.round(duration * audioSampleRate);
-              const wantsAudio =
-                project.audio.enabled &&
-                (!!cachedAudioArrayBuffer ||
-                  (!!project.audio.ambientTrack &&
-                    project.audio.ambientTrack !== 'none'));
+              const vw = v.videoWidth || 720;
+              const vh = v.videoHeight || 1280;
+              const sc = vw > maxDim || vh > maxDim ? Math.min(maxDim / vw, maxDim / vh) : 1;
+              const bmp = sc < 1
+                ? await createImageBitmap(v, {
+                    resizeWidth: Math.max(2, Math.round(vw * sc)),
+                    resizeHeight: Math.max(2, Math.round(vh * sc)),
+                    resizeQuality: 'medium',
+                  })
+                : await createImageBitmap(v);
+              ephemeralVideoFrameSet.add(bmp);
+              videoLoopBitmaps.set(cacheKey, bmp);
+            } catch {
+              // ignore bitmap capture fallback
+            }
+          }
+          return { media: v, bucket };
+        };
 
-              let ch0: Float32Array | null = null;
-              let ch1: Float32Array | null = null;
-
-              if (wantsAudio) {
-                const audioCacheKey = `${project.audio.customAudioUrl || project.audio.ambientTrack}_${duration}_${project.audio.volume ?? 0.7}_${project.audio.loop ?? true}`;
-                const cachedRendered = renderedAudioCache.get(audioCacheKey);
-                if (cachedRendered) {
-                  ch0 = cachedRendered.ch0;
-                  ch1 = cachedRendered.ch1;
-                } else {
-                  try {
-                    const offlineCtx = new OfflineAudioContext(
-                      2,
-                      totalAudioSamples,
-                      audioSampleRate
-                    );
-                    let sourceBuffer: AudioBuffer | null = null;
-                    if (cachedAudioArrayBuffer) {
-                      sourceBuffer = await offlineCtx.decodeAudioData(
-                        cachedAudioArrayBuffer.slice(0)
-                      );
-                    } else if (
-                      project.audio.ambientTrack &&
-                      project.audio.ambientTrack !== 'none'
-                    ) {
-                      sourceBuffer = await createLoopAudioBuffer(
-                        offlineCtx,
-                        project.audio.ambientTrack,
-                        duration
-                      );
-                    }
-
-                    if (sourceBuffer) {
-                      const src = offlineCtx.createBufferSource();
-                      src.buffer = sourceBuffer;
-                      src.loop = project.audio.loop ?? true;
-                      const gain = offlineCtx.createGain();
-                      gain.gain.value = project.audio.volume ?? 0.7;
-                      src.connect(gain);
-                      gain.connect(offlineCtx.destination);
-                      src.start(0);
-                      const renderedBuffer = await offlineCtx.startRendering();
-                      ch0 = renderedBuffer.getChannelData(0);
-                      ch1 =
-                        renderedBuffer.numberOfChannels > 1
-                          ? renderedBuffer.getChannelData(1)
-                          : ch0;
-                      setBoundedCache(renderedAudioCache, audioCacheKey, {
-                        ch0,
-                        ch1,
-                      });
-                    }
-                  } catch (decodeErr) {
-                    console.warn('Could not decode audio track, rendering silent audio:', decodeErr);
-                  }
-                }
+        try {
+          if (useAudioTrack) {
+            try {
+              const chunks = await ensureEncodedAudioChunks();
+              for (let ci = 0; ci < chunks.length; ci++) {
+                const c = chunks[ci];
+                muxer.addAudioChunkRaw(
+                  new Uint8Array(c.data),
+                  c.type,
+                  c.timestamp,
+                  c.duration,
+                  c.meta
+                );
               }
-
-              const chunkFrames = 8192;
-              const reusableSilence = new Float32Array(chunkFrames * 2);
-
-              for (let offset = 0; offset < totalAudioSamples; offset += chunkFrames) {
-                if (signal.aborted) {
-                  throw new Error('Rendering cancelled by user');
-                }
-                const count = Math.min(chunkFrames, totalAudioSamples - offset);
-                let planar: Float32Array<ArrayBuffer>;
-                if (ch0 && ch1) {
-                  planar = new Float32Array(count * 2);
-                  planar.set(ch0.subarray(offset, offset + count), 0);
-                  planar.set(ch1.subarray(offset, offset + count), count);
-                } else {
-                  planar =
-                    count === chunkFrames
-                      ? reusableSilence
-                      : new Float32Array(count * 2);
-                }
-
-                const audioData = new AudioData({
-                  format: 'f32-planar',
-                  sampleRate: audioSampleRate,
-                  numberOfFrames: count,
-                  numberOfChannels: 2,
-                  timestamp: Math.round((offset / audioSampleRate) * 1_000_000),
-                  data: planar,
-                });
-                audioEncoder.encode(audioData);
-                audioData.close();
-
-                if (audioEncoder.encodeQueueSize > 32) {
-                  await new Promise((r) => window.setTimeout(r, 2));
-                }
-              }
-              await audioEncoder.flush();
             } catch (audioErr) {
               if (signal.aborted) throw audioErr;
               console.warn('Offline audio encode error:', audioErr);
@@ -720,128 +1095,170 @@ export class VideoRendererEngine {
           }
 
           // Encode EVERY single frame f = 0 .. totalFrames - 1 deterministically at max throughput!
-          const MAX_ENCODE_QUEUE = 24;
+          const MAX_ENCODE_QUEUE = 40;
           const keyFrameInterval = Math.max(24, fps * 5);
           const renderStartMs = performance.now();
           let lastYieldMs = renderStartMs;
           let lastProgressMs = 0;
           let lastProgressPct = -1;
+          let prevVisualSig = '';
 
-          // For completely static slides, grab ONE VideoFrame from canvas and clone timestamps zero-copy
-          const staticTemplateFrame = !hasDynamicScene
-            ? new VideoFrame(renderCanvas, { timestamp: 0 })
-            : null;
+          const videoOverlayEntries = Object.entries(optimizedOverlays).filter(
+            (pair): pair is [string, HTMLVideoElement] => pair[1] instanceof HTMLVideoElement
+          );
+          const bgVideo =
+            optimizedBgMedia instanceof HTMLVideoElement ? optimizedBgMedia : null;
 
-          try {
-            for (let f = 0; f < totalFrames; f++) {
+          for (let f = 0; f < totalFrames; f++) {
+            if (signal.aborted) {
+              throw new Error('Rendering cancelled by user');
+            }
+            if (encoderFatalErr) {
+              throw encoderFatalErr;
+            }
+
+            while (videoEncoder.encodeQueueSize > MAX_ENCODE_QUEUE) {
+              await new Promise<void>((resolve) => {
+                const done = () => {
+                  window.clearTimeout(timer);
+                  resolve();
+                };
+                const timer = window.setTimeout(() => {
+                  if (dequeueResolver === done) dequeueResolver = null;
+                  resolve();
+                }, 8);
+                dequeueResolver = done;
+              });
               if (signal.aborted) {
                 throw new Error('Rendering cancelled by user');
               }
               if (encoderFatalErr) {
                 throw encoderFatalErr;
               }
+            }
 
-              while (videoEncoder.encodeQueueSize > MAX_ENCODE_QUEUE) {
-                await new Promise<void>((resolve) => {
-                  const done = () => {
-                    window.clearTimeout(timer);
-                    resolve();
-                  };
-                  const timer = window.setTimeout(() => {
-                    if (dequeueResolver === done) dequeueResolver = null;
-                    resolve();
-                  }, 10);
-                  dequeueResolver = done;
-                });
-                if (signal.aborted) {
-                  throw new Error('Rendering cancelled by user');
-                }
-                if (encoderFatalErr) {
-                  throw encoderFatalErr;
+            const timeSec = f / fps;
+            const normalizedTime =
+              totalFrames > 1 ? Math.min(1.0, f / (totalFrames - 1)) : 0;
+
+            let frameBgMedia: RenderableMedia | null = optimizedBgMedia;
+            let frameOverlays: Record<string, RenderableMedia> = optimizedOverlays;
+            let bgBucketSig = '';
+            let slotBucketSigs = '';
+
+            if (f > 0 && (bgVideo || videoOverlayEntries.length > 0)) {
+              const bgTask = bgVideo
+                ? resolveVideoFrameForTime(bgVideo, 'bg', timeSec, maxBgDim)
+                : null;
+              const slotTasks = videoOverlayEntries.map(([sid, vid]) =>
+                resolveVideoFrameForTime(vid, `s_${sid}`, timeSec, maxOverlayDim).then(
+                  (res) => [sid, res] as const
+                )
+              );
+
+              const [bgRes, slotResults] = await Promise.all([
+                bgTask,
+                Promise.all(slotTasks),
+              ]);
+              if (bgRes) {
+                frameBgMedia = bgRes.media;
+                bgBucketSig = String(bgRes.bucket);
+              }
+              if (slotResults.length > 0) {
+                frameOverlays = { ...optimizedOverlays };
+                for (const [sid, res] of slotResults) {
+                  frameOverlays[sid] = res.media;
+                  slotBucketSigs += `${sid}=${res.bucket};`;
                 }
               }
+            }
 
-              if (f > 0 && hasDynamicScene) {
-                const timeSec = f / fps;
-                const normalizedTime =
-                  totalFrames > 1 ? Math.min(1.0, f / (totalFrames - 1)) : 0;
+            const visualSig = computeFrameVisualSignature(
+              project,
+              timeSec,
+              normalizedTime,
+              bgBucketSig,
+              slotBucketSigs
+            );
 
-                if (optimizedBgMedia instanceof HTMLVideoElement) {
-                  await seekVideoFrame(optimizedBgMedia, timeSec);
-                }
-                for (const el of Object.values(optimizedOverlays)) {
-                  if (el instanceof HTMLVideoElement) {
-                    await seekVideoFrame(el, timeSec);
-                  }
-                }
+            const timestampUs = Math.round((f * 1_000_000) / fps);
+            const nextTimestampUs = Math.round(((f + 1) * 1_000_000) / fps);
+            const frameDurUs = Math.max(1, nextTimestampUs - timestampUs);
 
+            if (cachedSourceFrame && f > 0 && visualSig === prevVisualSig) {
+              // Zero-copy clone: skips canvas redraw and GPU-to-CPU pixel readback!
+              const clonedFrame = new VideoFrame(cachedSourceFrame, {
+                timestamp: timestampUs,
+                duration: frameDurUs,
+              });
+              videoEncoder.encode(clonedFrame, {
+                keyFrame: f === 0 || f % keyFrameInterval === 0,
+              });
+              clonedFrame.close();
+            } else {
+              if (f > 0) {
                 renderCanvasFrame(
                   renderCanvas,
                   project,
-                  optimizedBgMedia,
+                  frameBgMedia,
                   normalizedTime,
-                  logoImg,
-                  optimizedOverlays,
+                  resolvedLogoImg,
+                  frameOverlays,
                   false
                 );
               }
-
-              const timestampUs = Math.round((f * 1_000_000) / fps);
-              const nextTimestampUs = Math.round(((f + 1) * 1_000_000) / fps);
-              const frameDurUs = Math.max(1, nextTimestampUs - timestampUs);
-              const frame = staticTemplateFrame
-                ? new VideoFrame(staticTemplateFrame, {
-                    timestamp: timestampUs,
-                    duration: frameDurUs,
-                  })
-                : new VideoFrame(renderCanvas, {
-                    timestamp: timestampUs,
-                    duration: frameDurUs,
-                  });
-
-              videoEncoder.encode(frame, {
+              prevVisualSig = visualSig;
+              if (cachedSourceFrame) {
+                cachedSourceFrame.close();
+              }
+              cachedSourceFrame = new VideoFrame(renderCanvas, {
+                timestamp: timestampUs,
+                duration: frameDurUs,
+              });
+              const encodeFrame = new VideoFrame(cachedSourceFrame, {
+                timestamp: timestampUs,
+                duration: frameDurUs,
+              });
+              videoEncoder.encode(encodeFrame, {
                 keyFrame: f === 0 || f % keyFrameInterval === 0,
               });
-              frame.close();
-
-              const now = performance.now();
-              const pct = Math.min(99, Math.round(((f + 1) / totalFrames) * 98));
-              if (
-                (pct !== lastProgressPct && now - lastProgressMs >= 100) ||
-                f === 0 ||
-                f === totalFrames - 1
-              ) {
-                lastProgressPct = pct;
-                lastProgressMs = now;
-                const elapsedSec = Math.max(0.05, (now - renderStartMs) / 1000);
-                const rate = (f + 1) / elapsedSec;
-                const remainingSec = Math.max(
-                  0,
-                  Math.ceil((totalFrames - (f + 1)) / Math.max(1, rate))
-                );
-                onProgress({
-                  isRendering: true,
-                  currentFrame: f + 1,
-                  totalFrames,
-                  progressPercent: pct,
-                  timeRemainingSec: remainingSec,
-                });
-              }
-
-              // Wall-clock gated yield (~20Hz) avoids Chrome's 4ms/frame setTimeout clamping overhead
-              if (now - lastYieldMs >= 50) {
-                await new Promise((r) => window.setTimeout(r, 0));
-                lastYieldMs = performance.now();
-              }
+              encodeFrame.close();
             }
-          } finally {
-            if (staticTemplateFrame) {
-              try {
-                staticTemplateFrame.close();
-              } catch {
-                // ignore
-              }
+
+            const now = performance.now();
+            const pct = Math.min(99, Math.round(((f + 1) / totalFrames) * 98));
+            if (
+              (pct !== lastProgressPct && now - lastProgressMs >= 100) ||
+              f === 0 ||
+              f === totalFrames - 1
+            ) {
+              lastProgressPct = pct;
+              lastProgressMs = now;
+              const elapsedSec = Math.max(0.05, (now - renderStartMs) / 1000);
+              const rate = (f + 1) / elapsedSec;
+              const remainingSec = Math.max(
+                0,
+                Math.ceil((totalFrames - (f + 1)) / Math.max(1, rate))
+              );
+              onProgress({
+                isRendering: true,
+                currentFrame: f + 1,
+                totalFrames,
+                progressPercent: pct,
+                timeRemainingSec: remainingSec,
+              });
             }
+
+            // Non-throttled MessageChannel yield (~12Hz) prevents background-tab 1000ms timer clamps
+            if (now - lastYieldMs >= 80) {
+              await fastYield.yieldNow();
+              lastYieldMs = performance.now();
+            }
+          }
+
+          if (cachedSourceFrame) {
+            cachedSourceFrame.close();
+            cachedSourceFrame = null;
           }
 
           await videoEncoder.flush();
@@ -919,7 +1336,7 @@ export class VideoRendererEngine {
         project,
         resolvedBgMedia,
         0,
-        logoImg,
+        resolvedLogoImg,
         resolvedOverlays,
         false
       );
@@ -1128,11 +1545,11 @@ export class VideoRendererEngine {
       };
 
       if (resolvedBgMedia instanceof HTMLVideoElement) {
-        await prepareVideoForExport(resolvedBgMedia);
+        await prepareVideoForExport(resolvedBgMedia, true);
       }
       for (const el of Object.values(resolvedOverlays)) {
         if (el instanceof HTMLVideoElement) {
-          await prepareVideoForExport(el);
+          await prepareVideoForExport(el, true);
         }
       }
 
@@ -1282,7 +1699,7 @@ export class VideoRendererEngine {
               project,
               resolvedBgMedia,
               1.0,
-              logoImg,
+              resolvedLogoImg,
               resolvedOverlays,
               false
             );
@@ -1309,7 +1726,7 @@ export class VideoRendererEngine {
             project,
             resolvedBgMedia,
             normalizedTime,
-            logoImg,
+            resolvedLogoImg,
             resolvedOverlays,
             false
           );

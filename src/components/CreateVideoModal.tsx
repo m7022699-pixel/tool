@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { VideoProject, RenderProgress, ExportedVideo, AudioSettings } from '../types';
 import { VideoRendererEngine, ExportResult } from '../utils/videoExporter';
 import {
@@ -45,6 +45,14 @@ export const CreateVideoModal: React.FC<CreateVideoModalProps> = ({
   const [exportResult, setExportResult] = useState<ExportResult | null>(null);
   const [renderError, setRenderError] = useState<string | null>(null);
   const rendererEngineRef = useRef<VideoRendererEngine | null>(null);
+
+  useEffect(() => {
+    if (isOpen && !renderProgress) {
+      setExportResult(null);
+      setRenderError(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
@@ -110,7 +118,8 @@ export const CreateVideoModal: React.FC<CreateVideoModalProps> = ({
       } else {
         console.error('Render error:', err);
         setRenderProgress(null);
-        setRenderError('Failed to generate video. Please try again.');
+        const detail = err instanceof Error && err.message ? ` (${err.message})` : '';
+        setRenderError(`Failed to generate video${detail}. Please try again.`);
       }
     }
   };
@@ -267,6 +276,7 @@ export const CreateVideoModal: React.FC<CreateVideoModalProps> = ({
                 </span>
                 <div className="flex items-center gap-1.5 shrink-0">
                   {[
+                    { fps: 15, label: '15fps Ultra' },
                     { fps: 18, label: '18fps Turbo' },
                     { fps: 24, label: '24fps Fast' },
                     { fps: 30, label: '30fps Smooth' },

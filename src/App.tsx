@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useRef, lazy, Suspense } from 'react';
 import {
   VideoProject,
   ExportedVideo,
@@ -54,9 +54,15 @@ import { Template2SettingsTab } from './components/Template2SettingsTab';
 import { BackgroundSoundTab } from './components/BackgroundSoundTab';
 import { DesignPreview } from './components/DesignPreview';
 import { KeyframeTimeline } from './components/KeyframeTimeline';
-import { CreateVideoModal } from './components/CreateVideoModal';
-import { SavedLoopsTab } from './components/SavedLoopsTab';
-import { BulkMakerTab } from './components/BulkMakerTab';
+const CreateVideoModal = lazy(() =>
+  import('./components/CreateVideoModal').then((m) => ({ default: m.CreateVideoModal }))
+);
+const SavedLoopsTab = lazy(() =>
+  import('./components/SavedLoopsTab').then((m) => ({ default: m.SavedLoopsTab }))
+);
+const BulkMakerTab = lazy(() =>
+  import('./components/BulkMakerTab').then((m) => ({ default: m.BulkMakerTab }))
+);
 import {
   FileText,
   Image as ImageIcon,
@@ -1669,53 +1675,57 @@ export default function App() {
       {/* Main Studio Viewport */}
       <main className="flex-1 max-w-7xl w-full mx-auto p-4 md:p-6">
         {activeTopTab === 'history' ? (
-          <SavedLoopsTab
-            savedVideos={savedVideos}
-            onDeleteVideo={handleDeleteExport}
-          />
+          <Suspense fallback={<div className="py-12 text-center text-xs text-neutral-400">Loading saved videos...</div>}>
+            <SavedLoopsTab
+              savedVideos={savedVideos}
+              onDeleteVideo={handleDeleteExport}
+            />
+          </Suspense>
         ) : activeTopTab === 'bulk' ? (
-          <BulkMakerTab
-            baseProject={project}
-            activeLogo={activeLogo}
-            queue={bulkQueue}
-            onQueueChange={setBulkQueue}
-            mediaPool={bulkMediaPool}
-            onMediaPoolChange={setBulkMediaPool}
-            smartInput={bulkSmartInput}
-            onSmartInputChange={setBulkSmartInput}
-            titlesInput={bulkTitlesInput}
-            onTitlesInputChange={setBulkTitlesInput}
-            scriptsInput={bulkScriptsInput}
-            onScriptsInputChange={setBulkScriptsInput}
-            onSelectTemplate={(templateId: TemplateId) =>
-              setProject((prev) => ({ ...prev, activeTemplate: templateId }))
-            }
-            onUpdateDuration={handleUpdateDuration}
-            onUpdateResolution={(res) =>
-              setProject((prev) => ({ ...prev, resolution: res }))
-            }
-            onUpdateFps={(fps) =>
-              setProject((prev) => ({ ...prev, fps }))
-            }
-            onToggleAudio={() =>
-              setProject((prev) => ({
-                ...prev,
-                audio: { ...prev.audio, enabled: !prev.audio.enabled },
-              }))
-            }
-            onSaveExport={handleSaveExport}
-            onLoadProjectInStudio={(loadedProj) => {
-              setProject(loadedProj);
-              setPlayheadTime(0);
-              setActiveTopTab('create');
-            }}
-            onUpdateProject={setProject}
-            onRestoreDefaults={
-              project.activeTemplate === 'template-2'
-                ? handleRestoreTemplate2Defaults
-                : handleRestoreTemplateDefaults
-            }
-          />
+          <Suspense fallback={<div className="py-12 text-center text-xs text-neutral-400">Loading Bulk Maker...</div>}>
+            <BulkMakerTab
+              baseProject={project}
+              activeLogo={activeLogo}
+              queue={bulkQueue}
+              onQueueChange={setBulkQueue}
+              mediaPool={bulkMediaPool}
+              onMediaPoolChange={setBulkMediaPool}
+              smartInput={bulkSmartInput}
+              onSmartInputChange={setBulkSmartInput}
+              titlesInput={bulkTitlesInput}
+              onTitlesInputChange={setBulkTitlesInput}
+              scriptsInput={bulkScriptsInput}
+              onScriptsInputChange={setBulkScriptsInput}
+              onSelectTemplate={(templateId: TemplateId) =>
+                setProject((prev) => ({ ...prev, activeTemplate: templateId }))
+              }
+              onUpdateDuration={handleUpdateDuration}
+              onUpdateResolution={(res) =>
+                setProject((prev) => ({ ...prev, resolution: res }))
+              }
+              onUpdateFps={(fps) =>
+                setProject((prev) => ({ ...prev, fps }))
+              }
+              onToggleAudio={() =>
+                setProject((prev) => ({
+                  ...prev,
+                  audio: { ...prev.audio, enabled: !prev.audio.enabled },
+                }))
+              }
+              onSaveExport={handleSaveExport}
+              onLoadProjectInStudio={(loadedProj) => {
+                setProject(loadedProj);
+                setPlayheadTime(0);
+                setActiveTopTab('create');
+              }}
+              onUpdateProject={setProject}
+              onRestoreDefaults={
+                project.activeTemplate === 'template-2'
+                  ? handleRestoreTemplate2Defaults
+                  : handleRestoreTemplateDefaults
+              }
+            />
+          </Suspense>
         ) : (
           <>
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -2184,32 +2194,36 @@ export default function App() {
       </main>
 
       {/* Preview & Export Modal */}
-      <CreateVideoModal
-        isOpen={isCreateModalOpen}
-        onClose={() => setIsCreateModalOpen(false)}
-        project={project}
-        loadedMedia={loadedMedia}
-        loadedLogo={activeLogo}
-        loadedOverlayMap={loadedOverlayMap}
-        onSaveExport={handleSaveExport}
-        onUpdateDuration={handleUpdateDuration}
-        onUpdateResolution={(res) =>
-          setProject((prev) => ({ ...prev, resolution: res }))
-        }
-        onUpdateFps={(fps) =>
-          setProject((prev) => ({ ...prev, fps }))
-        }
-        onOpenSoundTab={() => {
-          setActiveTopTab('create');
-          setWorkspaceSubTab('sound');
-        }}
-        onUpdateAudio={(audioUpdate) =>
-          setProject((prev) => ({
-            ...prev,
-            audio: { ...prev.audio, ...audioUpdate },
-          }))
-        }
-      />
+      {isCreateModalOpen && (
+        <Suspense fallback={null}>
+          <CreateVideoModal
+            isOpen={isCreateModalOpen}
+            onClose={() => setIsCreateModalOpen(false)}
+            project={project}
+            loadedMedia={loadedMedia}
+            loadedLogo={activeLogo}
+            loadedOverlayMap={loadedOverlayMap}
+            onSaveExport={handleSaveExport}
+            onUpdateDuration={handleUpdateDuration}
+            onUpdateResolution={(res) =>
+              setProject((prev) => ({ ...prev, resolution: res }))
+            }
+            onUpdateFps={(fps) =>
+              setProject((prev) => ({ ...prev, fps }))
+            }
+            onOpenSoundTab={() => {
+              setActiveTopTab('create');
+              setWorkspaceSubTab('sound');
+            }}
+            onUpdateAudio={(audioUpdate) =>
+              setProject((prev) => ({
+                ...prev,
+                audio: { ...prev.audio, ...audioUpdate },
+              }))
+            }
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

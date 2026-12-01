@@ -123,7 +123,7 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
   void _onToggleAudio;
   const bulkUploadRef = useRef<HTMLInputElement>(null);
   const rowMediaInputRef = useRef<HTMLInputElement>(null);
-  const rendererRef = useRef<VideoRendererEngine | null>(null);
+  const activeRenderersRef = useRef<Set<VideoRendererEngine>>(new Set());
   const stopRequestedRef = useRef<boolean>(false);
 
   const [inputMode, setInputMode] = useState<'smart' | 'separate'>('smart');
@@ -480,12 +480,11 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
   const renderSingleItem = async (
     item: BulkQueueItem,
     indexInQueue: number,
-    totalToRender: number,
-    batchPos: number
+    onProgressPct?: (pct: number) => void
   ): Promise<ExportedVideo | null> => {
     const builtProject = buildBulkProjectFromItem(baseProject, item, buildOptions);
     const engine = new VideoRendererEngine();
-    rendererRef.current = engine;
+    activeRenderersRef.current.add(engine);
 
     onQueueChange((prev) =>
       prev.map((r) =>
@@ -506,14 +505,9 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
           const pct = prog.progressPercent;
           if (pct !== lastReportedPct) {
             lastReportedPct = pct;
-            setBatchStatus({
-              currentIndex: batchPos,
-              totalCount: totalToRender,
-              currentTitle: item.title,
-              currentPercent: pct,
-            });
+            onProgressPct?.(pct);
           }
-          const bucket = Math.floor(pct / 10);
+          const bucket = Math.floor(pct / 2);
           if (bucket !== lastQueuePctBucket) {
             lastQueuePctBucket = bucket;
             onQueueChange((prev) =>
@@ -581,7 +575,7 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
       );
       return null;
     } finally {
-      rendererRef.current = null;
+      activeRenderersRef.current.delete(engine);
     }
   };
 
@@ -600,29 +594,63 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
     setIsBatchRendering(true);
 
     const updatedRowsSnapshot = [...queue];
+    const progressByTarget = new Array<number>(targetItems.length).fill(0);
+    let completedInBatch = 0;
+    let nextCursor = 0;
 
-    for (let i = 0; i < targetItems.length; i++) {
-      if (stopRequestedRef.current) break;
-      const { item, idx } = targetItems[i];
+    let lastBannerKey = '';
+    const refreshBanner = (activeTitle: string) => {
+      const totalPctSum = progressByTarget.reduce((sum, p) => sum + p, 0);
+      const overallPct = Math.min(
+        100,
+        Math.round(totalPctSum / Math.max(1, targetItems.length))
+      );
+      const currentIdx = Math.min(targetItems.length, completedInBatch + 1);
+      const bannerKey = `${currentIdx}|${overallPct}|${activeTitle}`;
+      if (bannerKey === lastBannerKey) return;
+      lastBannerKey = bannerKey;
       setBatchStatus({
-        currentIndex: i + 1,
+        currentIndex: currentIdx,
         totalCount: targetItems.length,
-        currentTitle: item.title,
-        currentPercent: 0,
+        currentTitle: activeTitle,
+        currentPercent: overallPct,
       });
+    };
 
-      const exported = await renderSingleItem(item, idx, targetItems.length, i + 1);
-      if (exported) {
-        updatedRowsSnapshot[idx] = {
-          ...updatedRowsSnapshot[idx],
-          status: 'completed',
-          progressPercent: 100,
-          exportedVideo: exported,
-        };
+    refreshBanner(targetItems[0].item.title);
+
+    const hwThreads =
+      typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4;
+    const concurrency = targetItems.length >= 2 ? (hwThreads >= 4 ? 2 : 1) : 1;
+
+    const workerLoop = async () => {
+      while (!stopRequestedRef.current) {
+        const myPos = nextCursor++;
+        if (myPos >= targetItems.length) break;
+
+        const { item, idx } = targetItems[myPos];
+        refreshBanner(item.title);
+
+        const exported = await renderSingleItem(item, idx, (pct) => {
+          progressByTarget[myPos] = pct;
+          refreshBanner(item.title);
+        });
+
+        if (exported) {
+          progressByTarget[myPos] = 100;
+          updatedRowsSnapshot[idx] = {
+            ...updatedRowsSnapshot[idx],
+            status: 'completed',
+            progressPercent: 100,
+            exportedVideo: exported,
+          };
+        }
+        completedInBatch++;
+        refreshBanner(item.title);
       }
-      if (stopRequestedRef.current) break;
-      await new Promise((res) => setTimeout(res, 50));
-    }
+    };
+
+    await Promise.all(Array.from({ length: concurrency }, () => workerLoop()));
 
     setIsBatchRendering(false);
     setBatchStatus(null);
@@ -640,9 +668,9 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
 
   const handleStopBatch = () => {
     stopRequestedRef.current = true;
-    if (rendererRef.current) {
-      rendererRef.current.cancel();
-    }
+    activeRenderersRef.current.forEach((engine) => {
+      engine.cancel();
+    });
   };
 
   const handleDownloadTitlesTxt = () => {
@@ -792,6 +820,7 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
                 className="bg-neutral-950 border border-neutral-800 rounded-md px-2 py-1 text-xs text-neutral-200"
                 title="Lower FPS renders significantly faster"
               >
+                <option value={15}>15 fps (Ultra Fast)</option>
                 <option value={18}>18 fps (Turbo)</option>
                 <option value={24}>24 fps (Fast)</option>
                 <option value={30}>30 fps (Smooth)</option>
@@ -902,15 +931,7 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
             <div
               className="h-full bg-linear-to-r from-rose-600 to-amber-400 transition-all duration-150"
               style={{
-                width: `${Math.min(
-                  100,
-                  Math.round(
-                    (((batchStatus.currentIndex - 1) +
-                      batchStatus.currentPercent / 100) /
-                      Math.max(1, batchStatus.totalCount)) *
-                      100
-                  )
-                )}%`,
+                width: `${Math.min(100, batchStatus.currentPercent)}%`,
               }}
             />
           </div>

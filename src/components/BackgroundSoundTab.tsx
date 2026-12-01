@@ -77,7 +77,7 @@ export const BackgroundSoundTab: React.FC<BackgroundSoundTabProps> = ({
       customAudioName: file.name,
       customAudioSize: file.size,
       ambientTrack: 'none',
-      volume: audio.volume || 0.7,
+      volume: audio.volume ?? 0.7,
       loop: true,
     });
     e.target.value = '';

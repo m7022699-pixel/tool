@@ -30,11 +30,82 @@ export interface RenderLayoutInfo {
   overflowWarning: boolean;
 }
 
+export type RenderCanvasTarget = HTMLCanvasElement | OffscreenCanvas;
+export type RenderContext2D = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+
+export const ephemeralVideoFrameSet = new WeakSet<object>();
+
+function isVideoEl(el: unknown): el is HTMLVideoElement {
+  return typeof HTMLVideoElement !== 'undefined' && el instanceof HTMLVideoElement;
+}
+
+function isDynamicMediaEl(el: unknown): boolean {
+  return isVideoEl(el) || (typeof el === 'object' && el !== null && ephemeralVideoFrameSet.has(el));
+}
+
+function isDomCanvasEl(el: unknown): el is HTMLCanvasElement {
+  return typeof HTMLCanvasElement !== 'undefined' && el instanceof HTMLCanvasElement;
+}
+
+function isOffscreenCanvasEl(el: unknown): el is OffscreenCanvas {
+  return typeof OffscreenCanvas !== 'undefined' && el instanceof OffscreenCanvas;
+}
+
+function createScratchCanvas(w: number, h: number, alpha: boolean = true): RenderCanvasTarget {
+  if (typeof OffscreenCanvas !== 'undefined') {
+    const c = new OffscreenCanvas(w, h);
+    c.getContext('2d', { alpha });
+    return c;
+  }
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  c.getContext('2d', { alpha });
+  return c;
+}
+
+function get2DContext(canvas: RenderCanvasTarget, alpha: boolean = true): RenderContext2D | null {
+  return canvas.getContext('2d', { alpha }) as RenderContext2D | null;
+}
+
+/**
+ * Fast multi-ring soft shadow without expensive per-frame 2D Gaussian shadowBlur.
+ */
+function drawFastDropShadow(
+  ctx: RenderContext2D,
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  radius: number,
+  scaleRatio: number
+) {
+  const layers = [
+    { spread: 14 * scaleRatio, offsetY: 12 * scaleRatio, alpha: 0.14 },
+    { spread: 5 * scaleRatio, offsetY: 7 * scaleRatio, alpha: 0.24 },
+  ];
+  ctx.save();
+  for (let i = 0; i < layers.length; i++) {
+    const l = layers[i];
+    ctx.fillStyle = `rgba(0, 0, 0, ${l.alpha})`;
+    roundRect(
+      ctx,
+      x - l.spread,
+      y + l.offsetY - l.spread * 0.45,
+      width + l.spread * 2,
+      height + l.spread * 1.4,
+      radius > 0 ? radius + l.spread * 0.5 : 0
+    );
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
 /**
  * Draws a rounded rectangle path on a 2D canvas context.
  */
 function roundRect(
-  ctx: CanvasRenderingContext2D,
+  ctx: RenderContext2D,
   x: number,
   y: number,
   width: number,
@@ -89,7 +160,7 @@ function resolveFontDeclaration(
  * Wraps colored word tokens into lines that fit within maxWidth.
  */
 function wrapColoredTokens(
-  ctx: CanvasRenderingContext2D,
+  ctx: RenderContext2D,
   tokens: ColoredToken[],
   maxWidth: number
 ): ColoredToken[][] {
@@ -125,6 +196,7 @@ export type RenderableMedia =
   | HTMLImageElement
   | HTMLVideoElement
   | HTMLCanvasElement
+  | OffscreenCanvas
   | ImageBitmap;
 
 function isImageBitmapEl(el: RenderableMedia): el is ImageBitmap {
@@ -133,20 +205,20 @@ function isImageBitmapEl(el: RenderableMedia): el is ImageBitmap {
 
 function isRenderableReady(el: RenderableMedia | null | undefined): el is RenderableMedia {
   if (!el) return false;
-  if (el instanceof HTMLVideoElement) {
+  if (isVideoEl(el)) {
     return el.readyState >= 2 && el.videoWidth > 0;
   }
-  if (el instanceof HTMLCanvasElement || isImageBitmapEl(el)) {
+  if (isDomCanvasEl(el) || isOffscreenCanvasEl(el) || isImageBitmapEl(el)) {
     return el.width > 0 && el.height > 0;
   }
   return el.complete && el.naturalWidth > 0;
 }
 
 function getRenderableSize(el: RenderableMedia): { width: number; height: number } {
-  if (el instanceof HTMLVideoElement) {
+  if (isVideoEl(el)) {
     return { width: el.videoWidth || 1080, height: el.videoHeight || 720 };
   }
-  if (el instanceof HTMLCanvasElement || isImageBitmapEl(el)) {
+  if (isDomCanvasEl(el) || isOffscreenCanvasEl(el) || isImageBitmapEl(el)) {
     return { width: el.width || 1080, height: el.height || 720 };
   }
   return { width: el.naturalWidth || 1080, height: el.naturalHeight || 720 };
@@ -165,7 +237,7 @@ interface MeasuredColoredLine {
 }
 
 function measureColoredLineTokens(
-  ctx: CanvasRenderingContext2D,
+  ctx: RenderContext2D,
   line: ColoredToken[],
   spaceWidth: number
 ): MeasuredColoredLine {
@@ -182,7 +254,7 @@ function measureColoredLineTokens(
 }
 
 function drawMeasuredColoredLine(
-  ctx: CanvasRenderingContext2D,
+  ctx: RenderContext2D,
   line: MeasuredColoredLine,
   x: number,
   y: number,
@@ -208,7 +280,7 @@ function drawMeasuredColoredLine(
 }
 
 function drawColoredLine(
-  ctx: CanvasRenderingContext2D,
+  ctx: RenderContext2D,
   line: ColoredToken[],
   x: number,
   y: number,
@@ -221,9 +293,31 @@ function drawColoredLine(
   drawMeasuredColoredLine(ctx, measured, x, y, maxWidth, align);
 }
 
-// High-performance background blur cache for static images (never used for videos so videos animate smoothly)
-let cachedBgCanvas: HTMLCanvasElement | null = null;
-let cachedBgKey = '';
+function setCanvasLru<T extends { canvas?: RenderCanvasTarget } | RenderCanvasTarget>(
+  map: Map<string, T>,
+  key: string,
+  val: T,
+  max: number
+) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, val);
+  if (map.size > max) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) {
+      const evicted = map.get(oldestKey);
+      map.delete(oldestKey);
+      if (isDomCanvasEl(evicted) || isOffscreenCanvasEl(evicted)) {
+        evicted.width = 0;
+        evicted.height = 0;
+      } else if (evicted && 'canvas' in evicted && evicted.canvas) {
+        evicted.canvas.width = 0;
+        evicted.canvas.height = 0;
+      }
+    }
+  }
+}
+
+const bgCanvasCache = new Map<string, RenderCanvasTarget>();
 const imageCacheIds = new WeakMap<object, number>();
 let nextImageCacheId = 1;
 
@@ -236,10 +330,42 @@ function getImageCacheId(img: object): number {
   return id;
 }
 
-// Static upper panel offscreen compositor cache (eliminates shadowBlur + text rasterization across animated frames)
-let cachedStaticPanelCanvas: HTMLCanvasElement | null = null;
-let cachedStaticPanelKey = '';
-let cachedStaticPanelInfo: Omit<RenderLayoutInfo, 'mediaBounds'> | null = null;
+// Multi-entry LRU offscreen caches so concurrent & sequential renders achieve maximum cache hits
+const staticPanelCache = new Map<
+  string,
+  { canvas: RenderCanvasTarget; info: Omit<RenderLayoutInfo, 'mediaBounds'> }
+>();
+const fullBgCache = new Map<string, RenderCanvasTarget>();
+const roundedImageCache = new Map<string, RenderCanvasTarget>();
+const t1PanelSigCache = new WeakMap<object, string>();
+const t2PanelSigCache = new WeakMap<object, string>();
+
+function getPreRoundedOverlayCanvas(
+  el: RenderableMedia,
+  natW: number,
+  natH: number,
+  targetDrawW: number,
+  radiusPx: number
+): RenderCanvasTarget | null {
+  const imgId = getImageCacheId(el);
+  const ratioRadius = (radiusPx / Math.max(1, targetDrawW)) * natW;
+  const bucketedNatRadius = Math.max(2, Math.round(ratioRadius / 4) * 4);
+  const key = `${imgId}_${natW}x${natH}_${bucketedNatRadius}`;
+  const hit = roundedImageCache.get(key);
+  if (hit && hit.width > 0) {
+    roundedImageCache.delete(key);
+    roundedImageCache.set(key, hit);
+    return hit;
+  }
+  const c = createScratchCanvas(natW, natH, true);
+  const rCtx = get2DContext(c, true);
+  if (!rCtx) return null;
+  roundRect(rCtx, 0, 0, natW, natH, bucketedNatRadius);
+  rCtx.clip();
+  rCtx.drawImage(el, 0, 0, natW, natH);
+  setCanvasLru(roundedImageCache, key, c, 12);
+  return c;
+}
 
 let cachedT2LayoutKey = '';
 let cachedT2LayoutVal: {
@@ -265,7 +391,7 @@ let cachedT1LayoutVal: {
 } | null = null;
 
 function getBlurredImageBackgroundCanvas(
-  img: HTMLImageElement | HTMLCanvasElement | ImageBitmap,
+  img: RenderableMedia,
   width: number,
   height: number,
   naturalWidth: number,
@@ -275,32 +401,23 @@ function getBlurredImageBackgroundCanvas(
   bgScale: number,
   fitMode: 'fill' | 'fit' = 'fill',
   customBox?: { x: number; y: number; w: number; h: number }
-): HTMLCanvasElement {
+): RenderCanvasTarget {
   const imgId = getImageCacheId(img);
   const boxSig = customBox
     ? `${Math.round(customBox.x)}_${Math.round(customBox.y)}_${Math.round(customBox.w)}_${Math.round(customBox.h)}`
     : '';
   const key = `${imgId}_${width}x${height}_${naturalWidth}x${naturalHeight}_${bgBlur}_${bgDarkness}_${bgScale}_${fitMode}_${boxSig}`;
 
-  if (
-    cachedBgCanvas &&
-    cachedBgKey === key &&
-    cachedBgCanvas.width === width &&
-    cachedBgCanvas.height === height
-  ) {
-    return cachedBgCanvas;
+  const hit = bgCanvasCache.get(key);
+  if (hit && hit.width === width && hit.height === height) {
+    bgCanvasCache.delete(key);
+    bgCanvasCache.set(key, hit);
+    return hit;
   }
 
-  if (!cachedBgCanvas) {
-    cachedBgCanvas = document.createElement('canvas');
-  }
-  cachedBgCanvas.width = width;
-  cachedBgCanvas.height = height;
-
-  const bgCtx = cachedBgCanvas.getContext('2d');
-  if (!bgCtx) return cachedBgCanvas;
-
-  bgCtx.clearRect(0, 0, width, height);
+  const c = createScratchCanvas(width, height, false);
+  const bgCtx = get2DContext(c, false);
+  if (!bgCtx) return c;
 
   let bgX: number;
   let bgY: number;
@@ -336,12 +453,12 @@ function getBlurredImageBackgroundCanvas(
   }
   bgCtx.restore();
 
-  cachedBgKey = key;
-  return cachedBgCanvas;
+  setCanvasLru(bgCanvasCache, key, c, 8);
+  return c;
 }
 
 function drawBlurredBackdrop(
-  ctx: CanvasRenderingContext2D,
+  ctx: RenderContext2D,
   media: RenderableMedia,
   width: number,
   height: number,
@@ -351,7 +468,7 @@ function drawBlurredBackdrop(
   bgDarkness: number,
   bgScale: number
 ) {
-  if (!(media instanceof HTMLVideoElement)) {
+  if (!isVideoEl(media)) {
     const bgCanvas = getBlurredImageBackgroundCanvas(
       media,
       width,
@@ -508,7 +625,7 @@ export function computeFullCanvasImageRect(
  * Only the 9:16 canvas edges clip the output (plus optional corner radius on the image's own expanded bounds).
  */
 function drawSequenceImageLayer(
-  ctx: CanvasRenderingContext2D,
+  ctx: RenderContext2D,
   width: number,
   height: number,
   scaleRatio: number,
@@ -552,18 +669,22 @@ function drawSequenceImageLayer(
   }
 
   if (slot.shadow) {
-    ctx.shadowColor = 'rgba(0, 0, 0, 0.58)';
-    ctx.shadowBlur = 32 * scaleRatio;
-    ctx.shadowOffsetX = 0;
-    ctx.shadowOffsetY = 12 * scaleRatio;
-    roundRect(ctx, rect.x, rect.y, rect.width, rect.height, radius);
-    ctx.fillStyle = '#000000';
-    ctx.fill();
-    ctx.shadowColor = 'transparent';
+    drawFastDropShadow(ctx, rect.x, rect.y, rect.width, rect.height, radius, scaleRatio);
   }
 
-  // Draw expanded image across full canvas (clip only to the image's own expanded corners if radius > 0)
-  if (radius > 0) {
+  // Draw expanded image across full canvas without expensive per-frame clip() on static images
+  if (radius > 0 && !isDynamicMediaEl(el) && !interactiveEdit) {
+    const preRounded = getPreRoundedOverlayCanvas(el, natW, natH, rect.width, radius);
+    if (preRounded) {
+      ctx.drawImage(preRounded, rect.x, rect.y, rect.width, rect.height);
+    } else {
+      ctx.save();
+      roundRect(ctx, rect.x, rect.y, rect.width, rect.height, radius);
+      ctx.clip();
+      ctx.drawImage(el, rect.x, rect.y, rect.width, rect.height);
+      ctx.restore();
+    }
+  } else if (radius > 0) {
     ctx.save();
     roundRect(ctx, rect.x, rect.y, rect.width, rect.height, radius);
     ctx.clip();
@@ -913,15 +1034,16 @@ export function computeTemplate2SlotRect(
 }
 
 function renderTemplate2Frame(
-  canvas: HTMLCanvasElement,
+  canvas: RenderCanvasTarget,
   project: VideoProject,
   media: RenderableMedia | null,
   normalizedTime: number,
-  logoImg: HTMLImageElement | null = null,
+  logoImg: RenderableMedia | null = null,
   overlayElements: Record<string, RenderableMedia> = {},
-  interactiveEdit: boolean = false
+  interactiveEdit: boolean = false,
+  preRenderedPanel?: RenderableMedia | null
 ): RenderLayoutInfo {
-  const ctx = canvas.getContext('2d');
+  const ctx = get2DContext(canvas);
   const width = canvas.width;
   const height = canvas.height;
   const scaleRatio = width / 1080;
@@ -938,9 +1060,6 @@ function renderTemplate2Frame(
       overflowWarning: false,
     };
   }
-
-  ctx.fillStyle = '#0b0c10';
-  ctx.fillRect(0, 0, width, height);
 
   const layoutBounds = computeTemplate2LayoutBounds(
     width,
@@ -964,11 +1083,10 @@ function renderTemplate2Frame(
   }
 
   let computedBgMediaRect: RectBox = { ...lowerBounds };
-
-  // LAYER 1: BACKGROUND MEDIA (rendered across canvas BEHIND all other elements; never hard-clipped away)
-  if (isRenderableReady(media)) {
+  const mediaReady = isRenderableReady(media);
+  const hasSeqImages = (project.imageSequence || []).some((s) => s.visible && !!s.url);
+  if (mediaReady && media) {
     const { width: natW, height: natH } = getRenderableSize(media);
-
     computedBgMediaRect = computeTemplate2BgRect(
       width,
       height,
@@ -982,35 +1100,73 @@ function renderTemplate2Frame(
       motionOffsetX,
       motionOffsetY
     );
+  }
 
-    ctx.save();
-    ctx.drawImage(
-      media,
-      computedBgMediaRect.x,
-      computedBgMediaRect.y,
-      computedBgMediaRect.width,
-      computedBgMediaRect.height
-    );
+  const isT2BgStatic =
+    !isDynamicMediaEl(media) &&
+    (!t2.lowerMedia.bgMotionType || t2.lowerMedia.bgMotionType === 'static') &&
+    !(t2.lowerMedia.bgTrack?.keyframes?.length);
+  const t2BgMediaId = mediaReady && media ? getImageCacheId(media) : 0;
+  const t2FullBgKey = isT2BgStatic
+    ? `t2bg_${width}x${height}_${t2BgMediaId}_${hasSeqImages ? 1 : 0}_${Math.round(
+        computedBgMediaRect.x
+      )}_${Math.round(computedBgMediaRect.y)}_${Math.round(
+        computedBgMediaRect.width
+      )}_${Math.round(computedBgMediaRect.height)}_${t2.lowerMedia.bgDimness || 0}_${Math.round(
+        lowerBounds.y
+      )}`
+    : '';
 
-    if ((t2.lowerMedia.bgDimness || 0) > 0) {
-      ctx.fillStyle = `rgba(0, 0, 0, ${t2.lowerMedia.bgDimness})`;
-      ctx.fillRect(0, 0, width, height);
+  // LAYER 1: BACKGROUND MEDIA (Cached in LRU Map when static so concurrent renders & animated overlays blit 1x)
+  const cachedT2Bg = isT2BgStatic ? fullBgCache.get(t2FullBgKey) : undefined;
+  if (cachedT2Bg && cachedT2Bg.width === width && cachedT2Bg.height === height) {
+    fullBgCache.delete(t2FullBgKey);
+    fullBgCache.set(t2FullBgKey, cachedT2Bg);
+    ctx.drawImage(cachedT2Bg, 0, 0);
+  } else {
+    let newBgCanvas: RenderCanvasTarget | null = null;
+    let bgTargetCtx: RenderContext2D = ctx;
+    if (isT2BgStatic) {
+      newBgCanvas = createScratchCanvas(width, height, false);
+      const bCtx = get2DContext(newBgCanvas, false);
+      if (bCtx) bgTargetCtx = bCtx;
     }
-    ctx.restore();
-  } else if (!media) {
-    const hasSeqImages = (project.imageSequence || []).some((s) => s.visible && !!s.url);
-    if (!hasSeqImages) {
-      ctx.save();
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.35)';
-      ctx.font = `600 ${Math.round(24 * scaleRatio)}px Inter, sans-serif`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(
+
+    bgTargetCtx.fillStyle = '#0b0c10';
+    bgTargetCtx.fillRect(0, 0, width, height);
+
+    if (mediaReady && media) {
+      bgTargetCtx.save();
+      bgTargetCtx.drawImage(
+        media,
+        computedBgMediaRect.x,
+        computedBgMediaRect.y,
+        computedBgMediaRect.width,
+        computedBgMediaRect.height
+      );
+
+      if ((t2.lowerMedia.bgDimness || 0) > 0) {
+        bgTargetCtx.fillStyle = `rgba(0, 0, 0, ${t2.lowerMedia.bgDimness})`;
+        bgTargetCtx.fillRect(0, 0, width, height);
+      }
+      bgTargetCtx.restore();
+    } else if (!media && !hasSeqImages) {
+      bgTargetCtx.save();
+      bgTargetCtx.fillStyle = 'rgba(255, 255, 255, 0.35)';
+      bgTargetCtx.font = `600 ${Math.round(24 * scaleRatio)}px Inter, sans-serif`;
+      bgTargetCtx.textAlign = 'center';
+      bgTargetCtx.textBaseline = 'middle';
+      bgTargetCtx.fillText(
         'Upload background video/image or 3-image sequence in "Add Media"',
         lowerBounds.x + lowerBounds.width / 2,
         lowerBounds.y + lowerBounds.height / 2
       );
-      ctx.restore();
+      bgTargetCtx.restore();
+    }
+
+    if (isT2BgStatic && newBgCanvas && bgTargetCtx !== ctx) {
+      setCanvasLru(fullBgCache, t2FullBgKey, newBgCanvas, 8);
+      ctx.drawImage(newBgCanvas, 0, 0);
     }
   }
 
@@ -1057,7 +1213,18 @@ function renderTemplate2Frame(
       ctx.rotate((rotDeg * Math.PI) / 180);
       ctx.translate(-cx, -cy);
     }
-    if (radius > 0) {
+    if (radius > 0 && !isDynamicMediaEl(el) && !interactiveEdit) {
+      const preRounded = getPreRoundedOverlayCanvas(el, natW, natH, rect.width, radius);
+      if (preRounded) {
+        ctx.drawImage(preRounded, rect.x, rect.y, rect.width, rect.height);
+      } else {
+        ctx.save();
+        roundRect(ctx, rect.x, rect.y, rect.width, rect.height, radius);
+        ctx.clip();
+        ctx.drawImage(el, rect.x, rect.y, rect.width, rect.height);
+        ctx.restore();
+      }
+    } else if (radius > 0) {
       ctx.save();
       roundRect(ctx, rect.x, rect.y, rect.width, rect.height, radius);
       ctx.clip();
@@ -1074,29 +1241,42 @@ function renderTemplate2Frame(
     !(t2.panelTransform?.keyframes?.length) &&
     !(t2.brandingTransform?.keyframes?.length) &&
     !(t2.textTransform?.keyframes?.length);
+  const logoT2Size = logoImg ? getRenderableSize(logoImg).width : 0;
   const logoReadyId =
-    t2.branding.showBranding && logoImg && logoImg.complete && logoImg.naturalWidth > 0
-      ? `${getImageCacheId(logoImg)}_${logoImg.naturalWidth}`
+    t2.branding.showBranding && isRenderableReady(logoImg)
+      ? `${getImageCacheId(logoImg)}_${logoT2Size}`
       : '0';
-  const staticT2PanelKey = isT2PanelStatic
-    ? `t2_${width}x${height}_${logoReadyId}_${JSON.stringify([
+  let staticT2PanelKey = '';
+  if (isT2PanelStatic && !preRenderedPanel) {
+    let baseSig = t2PanelSigCache.get(project);
+    if (!baseSig) {
+      baseSig = JSON.stringify([
         t2.panel,
         t2.branding,
         t2.text,
         t2.accents,
         t2.lowerMedia.heightPercent,
         t2.lowerMedia.offsetY,
-      ])}`
-    : '';
+      ]);
+      t2PanelSigCache.set(project, baseSig);
+    }
+    staticT2PanelKey = `t2_${width}x${height}_${logoReadyId}_${baseSig}`;
+  }
 
-  if (
-    isT2PanelStatic &&
-    cachedStaticPanelCanvas &&
-    cachedStaticPanelInfo &&
-    cachedStaticPanelKey === staticT2PanelKey &&
-    cachedStaticPanelCanvas.width === width &&
-    cachedStaticPanelCanvas.height === height
-  ) {
+  const cachedT2Panel =
+    isT2PanelStatic && !preRenderedPanel ? staticPanelCache.get(staticT2PanelKey) : undefined;
+  const panelSourceToBlit =
+    isT2PanelStatic && isRenderableReady(preRenderedPanel)
+      ? preRenderedPanel
+      : cachedT2Panel && cachedT2Panel.canvas.width === width && cachedT2Panel.canvas.height === height
+      ? cachedT2Panel.canvas
+      : null;
+
+  if (panelSourceToBlit) {
+    if (cachedT2Panel) {
+      staticPanelCache.delete(staticT2PanelKey);
+      staticPanelCache.set(staticT2PanelKey, cachedT2Panel);
+    }
     const topDirtyY = Math.max(0, Math.floor(Math.min(panelBounds.y, dividerRect.y) - 4));
     const topDirtyBottom = Math.min(
       height,
@@ -1105,7 +1285,7 @@ function renderTemplate2Frame(
     const topDirtyH = Math.max(0, topDirtyBottom - topDirtyY);
     if (topDirtyH > 0) {
       ctx.drawImage(
-        cachedStaticPanelCanvas,
+        panelSourceToBlit,
         0,
         topDirtyY,
         width,
@@ -1120,7 +1300,7 @@ function renderTemplate2Frame(
       const ay = Math.max(0, Math.floor(bottomAccentRect.y));
       const ah = Math.min(height - ay, Math.ceil(bottomAccentRect.height + 2));
       if (ah > 0) {
-        ctx.drawImage(cachedStaticPanelCanvas, 0, ay, width, ah, 0, ay, width, ah);
+        ctx.drawImage(panelSourceToBlit, 0, ay, width, ah, 0, ay, width, ah);
       }
     }
 
@@ -1158,7 +1338,18 @@ function renderTemplate2Frame(
         ctx.rotate((rotDeg * Math.PI) / 180);
         ctx.translate(-cx, -cy);
       }
-      if (radius > 0) {
+      if (radius > 0 && !isDynamicMediaEl(el) && !interactiveEdit) {
+        const preRounded = getPreRoundedOverlayCanvas(el, natW, natH, rect.width, radius);
+        if (preRounded) {
+          ctx.drawImage(preRounded, rect.x, rect.y, rect.width, rect.height);
+        } else {
+          ctx.save();
+          roundRect(ctx, rect.x, rect.y, rect.width, rect.height, radius);
+          ctx.clip();
+          ctx.drawImage(el, rect.x, rect.y, rect.width, rect.height);
+          ctx.restore();
+        }
+      } else if (radius > 0) {
         ctx.save();
         roundRect(ctx, rect.x, rect.y, rect.width, rect.height, radius);
         ctx.clip();
@@ -1170,22 +1361,25 @@ function renderTemplate2Frame(
       ctx.restore();
     }
 
+    const fallbackInfo = cachedT2Panel?.info ?? {
+      panelBounds,
+      usedBulletFontSize1080: t2.text.fontSize,
+      requestedBulletFontSize1080: t2.text.fontSize,
+      wasAutoFitted: false,
+      overflowWarning: false,
+    };
     return {
-      ...cachedStaticPanelInfo,
+      ...fallbackInfo,
       mediaBounds: computedBgMediaRect,
     };
   }
 
-  let panelDrawCtx: CanvasRenderingContext2D = ctx;
+  let newT2PanelCanvas: RenderCanvasTarget | null = null;
+  let panelDrawCtx: RenderContext2D = ctx;
   if (isT2PanelStatic) {
-    if (!cachedStaticPanelCanvas) {
-      cachedStaticPanelCanvas = document.createElement('canvas');
-    }
-    cachedStaticPanelCanvas.width = width;
-    cachedStaticPanelCanvas.height = height;
-    const pCtx = cachedStaticPanelCanvas.getContext('2d');
+    newT2PanelCanvas = createScratchCanvas(width, height, true);
+    const pCtx = get2DContext(newT2PanelCanvas, true);
     if (pCtx) {
-      pCtx.clearRect(0, 0, width, height);
       panelDrawCtx = pCtx;
     }
   }
@@ -1240,8 +1434,7 @@ function renderTemplate2Frame(
   );
 
   // LAYER 4A: TOP-CENTER CHANNEL BRANDING (proportional to panelScale + headerEval)
-  const hasLogo =
-    t2.branding.showBranding && logoImg && logoImg.complete && logoImg.naturalWidth > 0;
+  const hasLogo = t2.branding.showBranding && isRenderableReady(logoImg);
   const channelName = t2.branding.showBranding ? (t2.branding.channelName || '').trim() : '';
   const subtitle = t2.branding.showBranding ? (t2.branding.subtitle || '').trim() : '';
   const hasText = channelName.length > 0 || subtitle.length > 0;
@@ -1303,7 +1496,8 @@ function renderTemplate2Frame(
         panelDrawCtx.clip();
       }
 
-      const aspect = logoImg.naturalWidth / Math.max(1, logoImg.naturalHeight);
+      const logoSizePx = getRenderableSize(logoImg);
+      const aspect = logoSizePx.width / Math.max(1, logoSizePx.height);
       let dw = logoDrawSize;
       let dh = logoDrawSize;
       if (aspect > 1) {
@@ -1547,10 +1741,27 @@ function renderTemplate2Frame(
     overflowWarning,
   };
 
-  if (isT2PanelStatic && cachedStaticPanelCanvas && panelDrawCtx !== ctx) {
-    cachedStaticPanelKey = staticT2PanelKey;
-    cachedStaticPanelInfo = t2InfoBase;
-    ctx.drawImage(cachedStaticPanelCanvas, 0, 0);
+  if (isT2PanelStatic && newT2PanelCanvas && panelDrawCtx !== ctx) {
+    setCanvasLru(staticPanelCache, staticT2PanelKey, {
+      canvas: newT2PanelCanvas,
+      info: t2InfoBase,
+    }, 8);
+    const topDirtyY = Math.max(0, Math.floor(Math.min(panelBounds.y, dividerRect.y) - 4));
+    const topDirtyBottom = Math.min(
+      height,
+      Math.ceil(Math.max(panelBounds.y + panelBounds.height, dividerRect.y + dividerRect.height) + 4)
+    );
+    const topDirtyH = Math.max(0, topDirtyBottom - topDirtyY);
+    if (topDirtyH > 0) {
+      ctx.drawImage(newT2PanelCanvas, 0, topDirtyY, width, topDirtyH, 0, topDirtyY, width, topDirtyH);
+    }
+    if (t2.accents.bottomAccentEnabled && bottomAccentRect.height > 0) {
+      const ay = Math.max(0, Math.floor(bottomAccentRect.y));
+      const ah = Math.min(height - ay, Math.ceil(bottomAccentRect.height + 2));
+      if (ah > 0) {
+        ctx.drawImage(newT2PanelCanvas, 0, ay, width, ah, 0, ay, width, ah);
+      }
+    }
   }
 
   // Optional sequence slots marked 'above-panel'
@@ -1588,7 +1799,18 @@ function renderTemplate2Frame(
       ctx.rotate((rotDeg * Math.PI) / 180);
       ctx.translate(-cx, -cy);
     }
-    if (radius > 0) {
+    if (radius > 0 && !isDynamicMediaEl(el) && !interactiveEdit) {
+      const preRounded = getPreRoundedOverlayCanvas(el, natW, natH, rect.width, radius);
+      if (preRounded) {
+        ctx.drawImage(preRounded, rect.x, rect.y, rect.width, rect.height);
+      } else {
+        ctx.save();
+        roundRect(ctx, rect.x, rect.y, rect.width, rect.height, radius);
+        ctx.clip();
+        ctx.drawImage(el, rect.x, rect.y, rect.width, rect.height);
+        ctx.restore();
+      }
+    } else if (radius > 0) {
       ctx.save();
       roundRect(ctx, rect.x, rect.y, rect.width, rect.height, radius);
       ctx.clip();
@@ -1611,13 +1833,14 @@ function renderTemplate2Frame(
  * Routes between Template 1 (original) and Template 2 (documentary 2-split).
  */
 export function renderCanvasFrame(
-  canvas: HTMLCanvasElement,
+  canvas: RenderCanvasTarget,
   project: VideoProject,
   media: RenderableMedia | null,
   normalizedTime: number,
-  logoImg: HTMLImageElement | null = null,
+  logoImg: RenderableMedia | null = null,
   overlayElements: Record<string, RenderableMedia> = {},
-  interactiveEdit: boolean = false
+  interactiveEdit: boolean = false,
+  preRenderedPanel?: RenderableMedia | null
 ): RenderLayoutInfo {
   if (project.activeTemplate === 'template-2') {
     return renderTemplate2Frame(
@@ -1627,11 +1850,12 @@ export function renderCanvasFrame(
       normalizedTime,
       logoImg,
       overlayElements,
-      interactiveEdit
+      interactiveEdit,
+      preRenderedPanel
     );
   }
 
-  const ctx = canvas.getContext('2d');
+  const ctx = get2DContext(canvas);
   const width = canvas.width;
   const height = canvas.height;
   const scaleRatio = width / 1080;
@@ -1648,11 +1872,8 @@ export function renderCanvasFrame(
     };
   }
 
-  // Fill canvas with neutral dark charcoal (never blue)
-  ctx.fillStyle = '#111216';
-  ctx.fillRect(0, 0, width, height);
-
-  const mediaSize = isRenderableReady(media)
+  const mediaReady = isRenderableReady(media);
+  const mediaSize = mediaReady
     ? getRenderableSize(media)
     : { width: 1080, height: 1920 };
   const naturalWidth = mediaSize.width;
@@ -1684,109 +1905,142 @@ export function renderCanvasFrame(
   const t1PanelScale = baseBounds.panelScale || 1.0;
   const panelScaleRatio = scaleRatio * t1PanelScale;
 
-  // 2. DRAW USER-SUPPLIED WEATHER BACKGROUND MEDIA
-  if (isRenderableReady(media)) {
-    if (project.adjust.backgroundFitMode === 'framed') {
-      drawBlurredBackdrop(
-        ctx,
-        media,
-        width,
-        height,
-        naturalWidth,
-        naturalHeight,
-        Math.max(12, project.adjust.bgBlur),
-        project.adjust.bgDarkness,
+  // 2. DRAW USER-SUPPLIED WEATHER BACKGROUND MEDIA (Cached across frames when static)
+  const isT1BgStatic =
+    !isDynamicMediaEl(media) &&
+    (!project.adjust.motionType || project.adjust.motionType === 'static') &&
+    !(project.adjust.bgTrack?.keyframes?.length);
+  const t1BgMediaId = mediaReady && media ? getImageCacheId(media) : 0;
+  const t1FullBgKey = isT1BgStatic
+    ? `t1bg_${width}x${height}_${t1BgMediaId}_${naturalWidth}x${naturalHeight}_${
+        project.adjust.backgroundFitMode
+      }_${project.adjust.fitMode}_${project.adjust.bgBlur}_${project.adjust.bgDarkness}_${
         project.adjust.bgScale
-      );
+      }_${project.adjust.imageBorderRadius}_${project.adjust.imageShadow ? 1 : 0}_${Math.round(
+        baseBounds.mediaBounds.x
+      )}_${Math.round(baseBounds.mediaBounds.y)}_${Math.round(
+        baseBounds.mediaBounds.width
+      )}_${Math.round(baseBounds.mediaBounds.height)}`
+    : '';
 
-      const mW = baseBounds.mediaBounds.width * motionScale;
-      const mH = baseBounds.mediaBounds.height * motionScale;
-      const mX = baseBounds.mediaBounds.x - (mW - baseBounds.mediaBounds.width) / 2 + motionOffsetX;
-      const mY = baseBounds.mediaBounds.y - (mH - baseBounds.mediaBounds.height) / 2 + motionOffsetY;
-      const imgRadius = Math.round(project.adjust.imageBorderRadius * scaleRatio);
+  const cachedT1Bg = isT1BgStatic ? fullBgCache.get(t1FullBgKey) : undefined;
+  if (cachedT1Bg && cachedT1Bg.width === width && cachedT1Bg.height === height) {
+    fullBgCache.delete(t1FullBgKey);
+    fullBgCache.set(t1FullBgKey, cachedT1Bg);
+    ctx.drawImage(cachedT1Bg, 0, 0);
+  } else {
+    let newT1BgCanvas: RenderCanvasTarget | null = null;
+    let bgTargetCtx: RenderContext2D = ctx;
+    if (isT1BgStatic) {
+      newT1BgCanvas = createScratchCanvas(width, height, false);
+      const bCtx = get2DContext(newT1BgCanvas, false);
+      if (bCtx) bgTargetCtx = bCtx;
+    }
 
-      ctx.save();
-      if (project.adjust.imageShadow) {
-        ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
-        ctx.shadowBlur = 32 * scaleRatio;
-        ctx.shadowOffsetY = 12 * scaleRatio;
-      }
-      roundRect(ctx, mX, mY, mW, mH, imgRadius);
-      if (project.adjust.imageShadow) {
-        ctx.fillStyle = '#000000';
-        ctx.fill();
-        ctx.shadowColor = 'transparent';
-      }
-      ctx.clip();
-      ctx.drawImage(media, mX, mY, mW, mH);
-      ctx.restore();
-    } else {
-      const mW = baseBounds.mediaBounds.width * motionScale;
-      const mH = baseBounds.mediaBounds.height * motionScale;
-      const mX = baseBounds.mediaBounds.x - (mW - baseBounds.mediaBounds.width) / 2 + motionOffsetX;
-      const mY = baseBounds.mediaBounds.y - (mH - baseBounds.mediaBounds.height) / 2 + motionOffsetY;
+    // Fill canvas with neutral dark charcoal (never blue)
+    bgTargetCtx.fillStyle = '#111216';
+    bgTargetCtx.fillRect(0, 0, width, height);
 
-      const exposesEdges = mX > 0 || mY > 0 || mX + mW < width || mY + mH < height;
-      if (exposesEdges && project.adjust.fitMode !== 'fit') {
+    if (mediaReady && media) {
+      if (project.adjust.backgroundFitMode === 'framed') {
         drawBlurredBackdrop(
-          ctx,
+          bgTargetCtx,
           media,
           width,
           height,
           naturalWidth,
           naturalHeight,
-          Math.max(24, project.adjust.bgBlur),
-          Math.max(0.35, project.adjust.bgDarkness),
+          Math.max(12, project.adjust.bgBlur),
+          project.adjust.bgDarkness,
           project.adjust.bgScale
         );
-      }
 
-      if (!(media instanceof HTMLVideoElement) && project.adjust.bgBlur > 0 && !exposesEdges) {
-        // Pre-render & cache blurred + darkened image box so 480 frames avoid full-canvas Gaussian blur
-        const blurredFrame = getBlurredImageBackgroundCanvas(
-          media,
-          width,
-          height,
-          naturalWidth,
-          naturalHeight,
-          project.adjust.bgBlur * scaleRatio,
-          project.adjust.bgDarkness,
-          project.adjust.scale || 1.0,
-          project.adjust.fitMode === 'fit' ? 'fit' : 'fill',
-          { x: mX, y: mY, w: mW, h: mH }
-        );
-        ctx.drawImage(blurredFrame, 0, 0);
+        const mW = baseBounds.mediaBounds.width * motionScale;
+        const mH = baseBounds.mediaBounds.height * motionScale;
+        const mX = baseBounds.mediaBounds.x - (mW - baseBounds.mediaBounds.width) / 2 + motionOffsetX;
+        const mY = baseBounds.mediaBounds.y - (mH - baseBounds.mediaBounds.height) / 2 + motionOffsetY;
+        const imgRadius = Math.round(project.adjust.imageBorderRadius * scaleRatio);
+
+        bgTargetCtx.save();
+        if (project.adjust.imageShadow) {
+          drawFastDropShadow(bgTargetCtx, mX, mY, mW, mH, imgRadius, scaleRatio);
+        }
+        roundRect(bgTargetCtx, mX, mY, mW, mH, imgRadius);
+        bgTargetCtx.clip();
+        bgTargetCtx.drawImage(media, mX, mY, mW, mH);
+        bgTargetCtx.restore();
       } else {
-        ctx.save();
-        if (project.adjust.bgBlur > 0) {
-          ctx.filter = `blur(${project.adjust.bgBlur * scaleRatio}px)`;
-        }
-        ctx.drawImage(media, mX, mY, mW, mH);
-        ctx.filter = 'none';
+        const mW = baseBounds.mediaBounds.width * motionScale;
+        const mH = baseBounds.mediaBounds.height * motionScale;
+        const mX = baseBounds.mediaBounds.x - (mW - baseBounds.mediaBounds.width) / 2 + motionOffsetX;
+        const mY = baseBounds.mediaBounds.y - (mH - baseBounds.mediaBounds.height) / 2 + motionOffsetY;
 
-        if (project.adjust.bgDarkness > 0) {
-          ctx.fillStyle = `rgba(0, 0, 0, ${project.adjust.bgDarkness})`;
-          ctx.fillRect(0, 0, width, height);
+        const exposesEdges = mX > 0 || mY > 0 || mX + mW < width || mY + mH < height;
+        if (exposesEdges && project.adjust.fitMode !== 'fit') {
+          drawBlurredBackdrop(
+            bgTargetCtx,
+            media,
+            width,
+            height,
+            naturalWidth,
+            naturalHeight,
+            Math.max(24, project.adjust.bgBlur),
+            Math.max(0.35, project.adjust.bgDarkness),
+            project.adjust.bgScale
+          );
         }
-        ctx.restore();
+
+        if (!isVideoEl(media) && project.adjust.bgBlur > 0 && !exposesEdges) {
+          const blurredFrame = getBlurredImageBackgroundCanvas(
+            media,
+            width,
+            height,
+            naturalWidth,
+            naturalHeight,
+            project.adjust.bgBlur * scaleRatio,
+            project.adjust.bgDarkness,
+            project.adjust.scale || 1.0,
+            project.adjust.fitMode === 'fit' ? 'fit' : 'fill',
+            { x: mX, y: mY, w: mW, h: mH }
+          );
+          bgTargetCtx.drawImage(blurredFrame, 0, 0);
+        } else {
+          bgTargetCtx.save();
+          if (project.adjust.bgBlur > 0) {
+            bgTargetCtx.filter = `blur(${project.adjust.bgBlur * scaleRatio}px)`;
+          }
+          bgTargetCtx.drawImage(media, mX, mY, mW, mH);
+          bgTargetCtx.filter = 'none';
+
+          if (project.adjust.bgDarkness > 0) {
+            bgTargetCtx.fillStyle = `rgba(0, 0, 0, ${project.adjust.bgDarkness})`;
+            bgTargetCtx.fillRect(0, 0, width, height);
+          }
+          bgTargetCtx.restore();
+        }
       }
-    }
-  } else if (!media) {
-    const grad = ctx.createLinearGradient(0, 0, 0, height);
-    grad.addColorStop(0, '#18181b');
-    grad.addColorStop(0.5, '#121215');
-    grad.addColorStop(1, '#09090b');
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, width, height);
+    } else if (!media) {
+      const grad = bgTargetCtx.createLinearGradient(0, 0, 0, height);
+      grad.addColorStop(0, '#18181b');
+      grad.addColorStop(0.5, '#121215');
+      grad.addColorStop(1, '#09090b');
+      bgTargetCtx.fillStyle = grad;
+      bgTargetCtx.fillRect(0, 0, width, height);
 
-    ctx.save();
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.35)';
-    ctx.font = `600 ${Math.round(24 * scaleRatio)}px Inter, sans-serif`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    const hintY = Math.max(80 * scaleRatio, baseBounds.panelBounds.y * 0.55);
-    ctx.fillText('Upload your weather footage in "Add Media"', width / 2, hintY);
-    ctx.restore();
+      bgTargetCtx.save();
+      bgTargetCtx.fillStyle = 'rgba(255, 255, 255, 0.35)';
+      bgTargetCtx.font = `600 ${Math.round(24 * scaleRatio)}px Inter, sans-serif`;
+      bgTargetCtx.textAlign = 'center';
+      bgTargetCtx.textBaseline = 'middle';
+      const hintY = Math.max(80 * scaleRatio, baseBounds.panelBounds.y * 0.55);
+      bgTargetCtx.fillText('Upload your weather footage in "Add Media"', width / 2, hintY);
+      bgTargetCtx.restore();
+    }
+
+    if (isT1BgStatic && newT1BgCanvas && bgTargetCtx !== ctx) {
+      setCanvasLru(fullBgCache, t1FullBgKey, newT1BgCanvas, 8);
+      ctx.drawImage(newT1BgCanvas, 0, 0);
+    }
   }
 
   // 2B. DRAW LAYER 2: SEQUENTIAL WEATHER IMAGE(S)
@@ -1817,28 +2071,48 @@ export function renderCanvasFrame(
     !(project.panelTransform?.keyframes?.length) &&
     !(project.brandingTransform?.keyframes?.length) &&
     !(project.textTransform?.keyframes?.length);
+  const logoT1Size = logoImg ? getRenderableSize(logoImg).width : 0;
   const logoT1Id =
-    project.branding.showBranding && logoImg && logoImg.complete && logoImg.naturalWidth > 0
-      ? `${getImageCacheId(logoImg)}_${logoImg.naturalWidth}`
+    project.branding.showBranding && isRenderableReady(logoImg)
+      ? `${getImageCacheId(logoImg)}_${logoT1Size}`
       : '0';
-  const staticT1PanelKey = isT1PanelStatic
-    ? `t1_${width}x${height}_${logoT1Id}_${JSON.stringify([
+  let staticT1PanelKey = '';
+  if (isT1PanelStatic && !preRenderedPanel) {
+    let baseSig = t1PanelSigCache.get(project);
+    if (!baseSig) {
+      baseSig = JSON.stringify([
         project.panel,
         project.branding,
         project.heading,
         project.script,
-      ])}`
-    : '';
+      ]);
+      t1PanelSigCache.set(project, baseSig);
+    }
+    staticT1PanelKey = `t1_${width}x${height}_${logoT1Id}_${baseSig}`;
+  }
 
-  if (
-    isT1PanelStatic &&
-    cachedStaticPanelCanvas &&
-    cachedStaticPanelInfo &&
-    cachedStaticPanelKey === staticT1PanelKey &&
-    cachedStaticPanelCanvas.width === width &&
-    cachedStaticPanelCanvas.height === height
-  ) {
-    ctx.drawImage(cachedStaticPanelCanvas, 0, 0);
+  const cachedT1Panel =
+    isT1PanelStatic && !preRenderedPanel ? staticPanelCache.get(staticT1PanelKey) : undefined;
+  const panelSourceT1 =
+    isT1PanelStatic && isRenderableReady(preRenderedPanel)
+      ? preRenderedPanel
+      : cachedT1Panel && cachedT1Panel.canvas.width === width && cachedT1Panel.canvas.height === height
+      ? cachedT1Panel.canvas
+      : null;
+
+  if (panelSourceT1) {
+    if (cachedT1Panel) {
+      staticPanelCache.delete(staticT1PanelKey);
+      staticPanelCache.set(staticT1PanelKey, cachedT1Panel);
+    }
+    const pad = Math.ceil(64 * panelScaleRatio);
+    const sx = Math.max(0, Math.floor(baseBounds.panelBounds.x - pad));
+    const sy = Math.max(0, Math.floor(baseBounds.panelBounds.y - pad));
+    const sw = Math.min(width - sx, Math.ceil(baseBounds.panelBounds.width + pad * 2));
+    const sh = Math.min(height - sy, Math.ceil(baseBounds.panelBounds.height + pad * 2));
+    if (sw > 0 && sh > 0) {
+      ctx.drawImage(panelSourceT1, sx, sy, sw, sh, sx, sy, sw, sh);
+    }
 
     for (const entry of activeSequenceSlots) {
       if (entry.slot.zOrder === 'above-panel') {
@@ -1856,23 +2130,26 @@ export function renderCanvasFrame(
       }
     }
 
+    const fallbackInfo = cachedT1Panel?.info ?? {
+      panelBounds: baseBounds.panelBounds,
+      usedBulletFontSize1080: project.script.fontSize,
+      requestedBulletFontSize1080: project.script.fontSize,
+      wasAutoFitted: false,
+      overflowWarning: false,
+    };
     return {
-      ...cachedStaticPanelInfo,
+      ...fallbackInfo,
       panelBounds: baseBounds.panelBounds,
       mediaBounds: baseBounds.mediaBounds,
     };
   }
 
-  let t1PanelCtx: CanvasRenderingContext2D = ctx;
+  let newT1PanelCanvas: RenderCanvasTarget | null = null;
+  let t1PanelCtx: RenderContext2D = ctx;
   if (isT1PanelStatic) {
-    if (!cachedStaticPanelCanvas) {
-      cachedStaticPanelCanvas = document.createElement('canvas');
-    }
-    cachedStaticPanelCanvas.width = width;
-    cachedStaticPanelCanvas.height = height;
-    const pCtx = cachedStaticPanelCanvas.getContext('2d');
+    newT1PanelCanvas = createScratchCanvas(width, height, true);
+    const pCtx = get2DContext(newT1PanelCanvas, true);
     if (pCtx) {
-      pCtx.clearRect(0, 0, width, height);
       t1PanelCtx = pCtx;
     }
   }
@@ -1937,11 +2214,7 @@ export function renderCanvasFrame(
   );
 
   // 4. DRAW CHANNEL BRANDING AT TOP OF BLACK PANEL (Logo + "24 SKY ALERT")
-  const hasLogo =
-    project.branding.showBranding &&
-    logoImg &&
-    logoImg.complete &&
-    logoImg.naturalWidth > 0;
+  const hasLogo = project.branding.showBranding && isRenderableReady(logoImg);
   const channelNameText = project.branding.showBranding ? project.branding.channelName.trim() : '';
   const hasChannelName = channelNameText.length > 0;
 
@@ -1961,7 +2234,8 @@ export function renderCanvasFrame(
     let drawnLogoW = 0;
     let drawnLogoH = 0;
     if (hasLogo && logoImg) {
-      const logoAspect = logoImg.naturalWidth / Math.max(1, logoImg.naturalHeight);
+      const logoSizePx = getRenderableSize(logoImg);
+      const logoAspect = logoSizePx.width / Math.max(1, logoSizePx.height);
       if (project.branding.logoShape === 'circle') {
         drawnLogoW = logoTargetSize;
         drawnLogoH = logoTargetSize;
@@ -2318,10 +2592,19 @@ export function renderCanvasFrame(
     overflowWarning,
   };
 
-  if (isT1PanelStatic && cachedStaticPanelCanvas && t1PanelCtx !== ctx) {
-    cachedStaticPanelKey = staticT1PanelKey;
-    cachedStaticPanelInfo = t1InfoBase;
-    ctx.drawImage(cachedStaticPanelCanvas, 0, 0);
+  if (isT1PanelStatic && newT1PanelCanvas && t1PanelCtx !== ctx) {
+    setCanvasLru(staticPanelCache, staticT1PanelKey, {
+      canvas: newT1PanelCanvas,
+      info: t1InfoBase,
+    }, 8);
+    const pad = Math.ceil(64 * panelScaleRatio);
+    const sx = Math.max(0, Math.floor(panelX - pad));
+    const sy = Math.max(0, Math.floor(panelY - pad));
+    const sw = Math.min(width - sx, Math.ceil(panelW + pad * 2));
+    const sh = Math.min(height - sy, Math.ceil(panelH + pad * 2));
+    if (sw > 0 && sh > 0) {
+      ctx.drawImage(newT1PanelCanvas, sx, sy, sw, sh, sx, sy, sw, sh);
+    }
   }
 
   for (const entry of activeSequenceSlots) {
@@ -2458,3 +2741,120 @@ export function getCanvasLayerBounds(
     overlayMap,
   };
 }
+
+/**
+ * Renders ONLY the static template panel (branding + heading + bullets/paragraph + accents)
+ * into a transferable ImageBitmap using main-thread loaded Google Fonts, so off-main-thread
+ * Web Workers can composite frames identically without font loading issues.
+ */
+export async function renderStaticPanelBitmapForExport(
+  project: VideoProject,
+  logoImg: RenderableMedia | null,
+  width: number,
+  height: number
+): Promise<ImageBitmap | null> {
+  if (typeof createImageBitmap !== 'function') return null;
+
+  const isT2 = project.activeTemplate === 'template-2';
+  const isPanelStatic = isT2
+    ? !(project.template2.panelTransform?.keyframes?.length) &&
+      !(project.template2.brandingTransform?.keyframes?.length) &&
+      !(project.template2.textTransform?.keyframes?.length)
+    : !(project.panelTransform?.keyframes?.length) &&
+      !(project.brandingTransform?.keyframes?.length) &&
+      !(project.textTransform?.keyframes?.length);
+
+  if (!isPanelStatic) return null;
+
+  const scratch = createScratchCanvas(width, height, true);
+  // Render frame 0 with no media/slots so staticPanelCache captures the clean static panel layer
+  const prevSeq = project.imageSequence;
+  const strippedProject: VideoProject = {
+    ...project,
+    mediaUrl: '',
+    imageSequence: [],
+  };
+  renderCanvasFrame(scratch, strippedProject, null, 0, logoImg, {}, false);
+  strippedProject.imageSequence = prevSeq;
+
+  // Retrieve the cached transparent panel layer (which excludes the opaque background fill)
+  const logoReady = isRenderableReady(logoImg);
+  if (isT2) {
+    const t2 = project.template2;
+    const logoSize = logoImg ? getRenderableSize(logoImg).width : 0;
+    const logoId = t2.branding.showBranding && logoReady ? `${getImageCacheId(logoImg!)}_${logoSize}` : '0';
+    const baseSig = t2PanelSigCache.get(strippedProject) || '';
+    const hit = staticPanelCache.get(`t2_${width}x${height}_${logoId}_${baseSig}`);
+    scratch.width = 0;
+    scratch.height = 0;
+    if (hit && hit.canvas.width > 0) {
+      return createImageBitmap(hit.canvas);
+    }
+    return null;
+  } else {
+    const logoSize = logoImg ? getRenderableSize(logoImg).width : 0;
+    const logoId = project.branding.showBranding && logoReady ? `${getImageCacheId(logoImg!)}_${logoSize}` : '0';
+    const baseSig = t1PanelSigCache.get(strippedProject) || '';
+    const hit = staticPanelCache.get(`t1_${width}x${height}_${logoId}_${baseSig}`);
+    scratch.width = 0;
+    scratch.height = 0;
+    if (hit && hit.canvas.width > 0) {
+      return createImageBitmap(hit.canvas);
+    }
+    return null;
+  }
+}
+
+/**
+ * Computes a quantized visual signature for the current timestamp so identical or sub-0.3px
+ * unchanged frames can zero-copy clone the previous VideoFrame without redrawing or GPU readback.
+ */
+export function computeFrameVisualSignature(
+  project: VideoProject,
+  currentTimeSec: number,
+  normalizedTime: number,
+  bgVideoTimeSig: string = '',
+  slotVideoTimeSigs: string = ''
+): string {
+  const isT2 = project.activeTemplate === 'template-2';
+  const activeSlots = getActiveSequenceSlotsAtTime(
+    project.imageSequence || [],
+    project.sequenceTransition || { enabled: true, type: 'crossfade', duration: 0.35 },
+    currentTimeSec
+  );
+
+  let slotSig = '';
+  for (let i = 0; i < activeSlots.length; i++) {
+    const entry = activeSlots[i];
+    const tr = evaluateImageTransformAtTime(entry.slot, currentTimeSec, false);
+    const effOpacity = tr.opacity ?? entry.slot.opacity ?? 1.0;
+    const alpha = Math.max(0, Math.min(1, effOpacity * entry.alpha));
+    slotSig += `${entry.slot.id}:${Math.round(alpha * 255)}:${Math.round(tr.zoom * 1500)}:${Math.round(
+      tr.posX * 2
+    )}:${Math.round(tr.posY * 2)}:${Math.round((tr.rotation ?? 0) * 10)};`;
+  }
+
+  let bgSig = '';
+  if (isT2) {
+    const mType = project.template2.lowerMedia.bgMotionType || 'static';
+    if (mType !== 'static' || (project.template2.lowerMedia.bgTrack?.keyframes?.length || 0) > 1) {
+      const tr = evaluateTrackTransformAtTime(project.template2.lowerMedia.bgTrack, currentTimeSec, false);
+      const qTime = mType !== 'static' ? Math.round(normalizedTime * 360) : 0;
+      bgSig = `m${qTime}:${Math.round(tr.zoom * 1500)}:${Math.round(tr.posX * 2)}:${Math.round(
+        tr.posY * 2
+      )}`;
+    }
+  } else {
+    const mType = project.adjust.motionType || 'static';
+    if (mType !== 'static' || (project.adjust.bgTrack?.keyframes?.length || 0) > 1) {
+      const tr = evaluateTrackTransformAtTime(project.adjust.bgTrack, currentTimeSec, false);
+      const qTime = mType !== 'static' ? Math.round(normalizedTime * 360) : 0;
+      bgSig = `m${qTime}:${Math.round(tr.zoom * 1500)}:${Math.round(tr.posX * 2)}:${Math.round(
+        tr.posY * 2
+      )}`;
+    }
+  }
+
+  return `${slotSig}|${bgSig}|${bgVideoTimeSig}|${slotVideoTimeSigs}`;
+}
+
