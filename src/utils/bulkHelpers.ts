@@ -1,0 +1,630 @@
+import {
+  AutoAnimationPreset,
+  BulkQueueItem,
+  BulkScriptDelimiter,
+  BulkTextExportFormat,
+  ImageSequenceSlot,
+  VideoProject,
+} from '../types';
+import {
+  findNumericWordIndices,
+  parseParagraphTokens,
+  parseScriptToBullets,
+} from './scriptParser';
+import { extractImportantKeywords, isWordKeyword } from './keywordExtractor';
+import {
+  clampZoom,
+  generateSlotPresetKeyframes,
+  remapTrackDuration,
+} from './keyframeAnimation';
+
+export function naturalSortFiles(files: FileList | File[]): File[] {
+  const arr = Array.from(files);
+  return arr.sort((a, b) =>
+    a.name.localeCompare(b.name, undefined, {
+      numeric: true,
+      sensitivity: 'base',
+    })
+  );
+}
+
+export function splitBulkTitles(rawTitles: string): string[] {
+  return (rawTitles || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+}
+
+export function splitBulkScripts(
+  rawScripts: string,
+  delimiter: BulkScriptDelimiter
+): string[] {
+  const input = (rawScripts || '').trim();
+  if (!input) return [];
+
+  let parts: string[];
+  if (delimiter === '---') {
+    parts = input.split(/^\s*---+\s*$/m);
+  } else if (delimiter === '===') {
+    parts = input.split(/^\s*===+\s*$/m);
+  } else {
+    parts = input.split(/\r?\n\s*\r?\n+/);
+  }
+
+  return parts.map((p) => p.trim()).filter((p) => p.length > 0);
+}
+
+export interface ParsedBulkEntry {
+  title: string;
+  script: string;
+}
+
+const TITLE_LINE_REGEX =
+  /^(?:[-*•]\s*)?(?:\d+[.)]\s*)?(?:VIDEO\s*\d*\s*[-:]\s*)?(?:TITLE|HEADING)(?:\s+\d+)?\s*:\s*(.*)$/i;
+const SCRIPT_LINE_REGEX =
+  /^(?:[-*•]\s*)?SCRIPT(?:\s*\([^)]*\)|\s*\[[^\]]*\]|\s+\d+\s*(?:words?)?)?\s*:\s*(.*)$/i;
+const INLINE_SCRIPT_SPLIT_REGEX =
+  /\s+(SCRIPT(?:\s*\([^)]*\)|\s*\[[^\]]*\]|\s+\d+\s*(?:words?)?)?\s*:\s*)/i;
+const SEPARATOR_LINE_REGEX = /^\s*(?:---+|\*\*\*+|===+)\s*$/;
+
+/**
+ * Automatically detects and separates TITLE: and SCRIPT (...): blocks from combined bulk text.
+ * Supports:
+ * - "TITLE: ..." followed by "SCRIPT (64 words): ..." or "SCRIPT: ..."
+ * - Multiple blocks with or without blank lines or "---" separators
+ * - Multi-line scripts (including bullet points) until the next TITLE:
+ * - Fallback to "---" / "===" / blank-line splitting when no TITLE: tags are present
+ */
+export function parseSmartBulkBlocks(rawInput: string): ParsedBulkEntry[] {
+  const normalized = (rawInput || '').replace(/\r\n/g, '\n').trim();
+  if (!normalized) return [];
+
+  // Pre-split any line where TITLE: and SCRIPT (...): appear on the exact same line
+  const rawLines = normalized.split('\n');
+  const lines: string[] = [];
+  for (const rawLine of rawLines) {
+    if (TITLE_LINE_REGEX.test(rawLine.trim()) && INLINE_SCRIPT_SPLIT_REGEX.test(rawLine)) {
+      const idx = rawLine.search(INLINE_SCRIPT_SPLIT_REGEX);
+      if (idx > 0) {
+        lines.push(rawLine.slice(0, idx).trim());
+        lines.push(rawLine.slice(idx).trim());
+        continue;
+      }
+    }
+    lines.push(rawLine);
+  }
+
+  const hasExplicitTags = lines.some(
+    (l) => TITLE_LINE_REGEX.test(l.trim()) || SCRIPT_LINE_REGEX.test(l.trim())
+  );
+
+  if (!hasExplicitTags) {
+    // Fallback: split plain blocks by --- / === or double blank lines
+    const blocks = normalized
+      .split(/^\s*(?:---+|===+)\s*$/m)
+      .flatMap((chunk) =>
+        chunk.includes('\n\n') ? chunk.split(/\n\s*\n+/) : [chunk]
+      )
+      .map((b) => b.trim())
+      .filter(Boolean);
+
+    return blocks.map((block, idx) => ({
+      title: deriveDefaultTitleFromScript(block, idx),
+      script: block,
+    }));
+  }
+
+  const entries: ParsedBulkEntry[] = [];
+  let currentTitle: string | null = null;
+  let currentScriptLines: string[] = [];
+  let inScript = false;
+
+  const flushEntry = () => {
+    const cleanScript = currentScriptLines.join('\n').trim();
+    const cleanTitle = (currentTitle ?? '').trim();
+    if (cleanTitle || cleanScript) {
+      entries.push({
+        title: cleanTitle || deriveDefaultTitleFromScript(cleanScript, entries.length),
+        script: cleanScript,
+      });
+    }
+    currentTitle = null;
+    currentScriptLines = [];
+    inScript = false;
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+
+    if (SEPARATOR_LINE_REGEX.test(trimmed)) {
+      if (currentTitle !== null || currentScriptLines.length > 0) {
+        flushEntry();
+      }
+      continue;
+    }
+
+    const titleMatch = trimmed.match(TITLE_LINE_REGEX);
+    if (titleMatch) {
+      if (currentTitle !== null || currentScriptLines.length > 0) {
+        flushEntry();
+      }
+      currentTitle = titleMatch[1].trim();
+      inScript = false;
+      continue;
+    }
+
+    const scriptMatch = trimmed.match(SCRIPT_LINE_REGEX);
+    if (scriptMatch) {
+      inScript = true;
+      const inlineBody = scriptMatch[1].trim();
+      if (inlineBody) {
+        currentScriptLines.push(inlineBody);
+      }
+      continue;
+    }
+
+    if (!trimmed) {
+      // Preserve single blank line inside multi-line script only if we already started script
+      if (inScript && currentScriptLines.length > 0) {
+        if (currentScriptLines[currentScriptLines.length - 1] !== '') {
+          currentScriptLines.push('');
+        }
+      }
+      continue;
+    }
+
+    // Normal text line
+    if (inScript) {
+      currentScriptLines.push(trimmed);
+    } else if (currentTitle !== null) {
+      // User wrote TITLE: followed directly by script text without SCRIPT: prefix
+      inScript = true;
+      currentScriptLines.push(trimmed);
+    } else {
+      // Text appeared before any TITLE:/SCRIPT: header
+      inScript = true;
+      currentScriptLines.push(trimmed);
+    }
+  }
+
+  if (currentTitle !== null || currentScriptLines.length > 0) {
+    flushEntry();
+  }
+
+  return entries;
+}
+
+export function deriveDefaultTitleFromScript(
+  scriptRaw: string,
+  index: number
+): string {
+  const firstLine = (scriptRaw || '')
+    .split(/\r?\n/)
+    .map((l) => l.replace(/^[\s•●▪▫▸►\-–—*]+/, '').trim())
+    .find((l) => l.length > 0);
+  if (!firstLine) return `Short Video ${index + 1}`;
+  const words = firstLine.split(/\s+/).slice(0, 8).join(' ');
+  return words.length < firstLine.length ? `${words}...` : words;
+}
+
+export function getSafeVideoFilename(
+  title: string,
+  index: number,
+  durationSec: number,
+  mimeType?: string
+): string {
+  const ext = mimeType?.includes('mp4') ? 'mp4' : 'webm';
+  const numPrefix = String(index + 1).padStart(2, '0');
+  const cleanTitle = (title || `Video_${numPrefix}`)
+    .replace(/#\S+/g, '') // strip hashtags from video filename while keeping them in title & .txt
+    .trim()
+    .replace(/[<>:"/\\|?*\x00-\x1F]/g, '')
+    .replace(/\s+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 80);
+  return `${numPrefix}_${cleanTitle || 'Video'}_${Math.round(durationSec)}s.${ext}`;
+}
+
+export function formatBulkTitlesText(
+  items: BulkQueueItem[],
+  format: BulkTextExportFormat,
+  durationSec: number,
+  mimeType?: string
+): string {
+  if (items.length === 0) return '';
+
+  if (format === 'titles-only') {
+    return items
+      .map((item, idx) => item.title.trim() || `Short Video ${idx + 1}`)
+      .join('\n');
+  }
+
+  if (format === 'numbered-with-files') {
+    return items
+      .map((item, idx) => {
+        const title = item.title.trim() || `Short Video ${idx + 1}`;
+        const file = getSafeVideoFilename(
+          title,
+          idx,
+          item.exportedVideo?.duration ?? durationSec,
+          item.exportedVideo?.mimeType ?? mimeType
+        );
+        return `${idx + 1}. ${title}  |  File: ${file}`;
+      })
+      .join('\n');
+  }
+
+  return items
+    .map((item, idx) => {
+      const title = item.title.trim() || `Short Video ${idx + 1}`;
+      const file = getSafeVideoFilename(
+        title,
+        idx,
+        item.exportedVideo?.duration ?? durationSec,
+        item.exportedVideo?.mimeType ?? mimeType
+      );
+      return [
+        `[${idx + 1}] ${title}`,
+        `File: ${file}`,
+        `Script:`,
+        item.scriptRaw.trim() || '(No script)',
+      ].join('\n');
+    })
+    .join('\n\n----------------------------------------\n\n');
+}
+
+export function downloadTextFile(filename: string, content: string): void {
+  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export function triggerVideoDownload(videoUrl: string, filename: string): void {
+  const a = document.createElement('a');
+  a.href = videoUrl;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+}
+
+export interface BuildBulkProjectOptions {
+  autoHighlightNumbers: boolean;
+  autoHighlightKeywords: boolean;
+  useStudioBgFallback: boolean;
+  sequencePresetOverride: 'studio' | AutoAnimationPreset;
+}
+
+export function buildBulkProjectFromItem(
+  baseProject: VideoProject,
+  item: BulkQueueItem,
+  options: BuildBulkProjectOptions
+): VideoProject {
+  const rawDur = item.customDurationSeconds ?? baseProject.durationSeconds ?? 8;
+  const duration = Math.max(2, Math.min(60, Math.round(rawDur)));
+  const baseDur = Math.max(2, Math.min(60, Math.round(baseProject.durationSeconds || 8)));
+  const rawScript = (item.scriptRaw || '').trim();
+  const safeTitle = item.title.trim() || 'Untitled Short';
+
+  // 1. Resolve Script for Template 1 & Template 2
+  let nextScript = { ...baseProject.script };
+  let nextT2Text = { ...baseProject.template2.text };
+
+  if (baseProject.activeTemplate === 'template-2') {
+    const { flatWords } = parseParagraphTokens(rawScript);
+    const orangeSet = new Set<number>();
+    const blueSet = new Set<number>();
+
+    if (options.autoHighlightKeywords && rawScript) {
+      const kws = extractImportantKeywords(rawScript);
+      flatWords.forEach((w) => {
+        if (isWordKeyword(w.text, kws)) {
+          orangeSet.add(w.index);
+        }
+      });
+    }
+
+    if (options.autoHighlightNumbers && rawScript) {
+      flatWords.forEach((w) => {
+        if (/\d/.test(w.text)) {
+          if (!orangeSet.has(w.index)) {
+            blueSet.add(w.index);
+          }
+        }
+      });
+    }
+
+    nextT2Text = {
+      ...nextT2Text,
+      content: rawScript,
+      orangeWords: Array.from(orangeSet).sort((a, b) => a - b),
+      blueWords: Array.from(blueSet).sort((a, b) => a - b),
+    };
+  } else {
+    let bullets = parseScriptToBullets(rawScript);
+    const extractedKws =
+      options.autoHighlightKeywords && rawScript
+        ? extractImportantKeywords(rawScript)
+        : [];
+
+    bullets = bullets.map((b) => {
+      const words = b.text.split(/\s+/).filter(Boolean);
+      const yellowSet = new Set<number>();
+
+      if (options.autoHighlightNumbers) {
+        findNumericWordIndices(b.text).forEach((wi) => yellowSet.add(wi));
+      }
+      if (options.autoHighlightKeywords && extractedKws.length > 0) {
+        words.forEach((word, wi) => {
+          if (isWordKeyword(word, extractedKws)) {
+            yellowSet.add(wi);
+          }
+        });
+      }
+
+      return {
+        ...b,
+        highlightedWords: Array.from(yellowSet).sort((a, b) => a - b),
+      };
+    });
+
+    nextScript = {
+      ...nextScript,
+      text: rawScript,
+      bullets,
+    };
+  }
+
+  // 2. Resolve Layer 1 Background Media
+  let mediaUrl = '';
+  let mediaName = '';
+  let mediaType: 'image' | 'video' = 'image';
+
+  if (item.backgroundMedia) {
+    mediaUrl = item.backgroundMedia.url;
+    mediaName = item.backgroundMedia.name;
+    mediaType = item.backgroundMedia.type;
+  } else if (options.useStudioBgFallback && baseProject.mediaUrl) {
+    mediaUrl = baseProject.mediaUrl;
+    mediaName = baseProject.mediaName;
+    mediaType = baseProject.mediaType;
+  }
+
+  // 3. Resolve Layer 2 Image Sequence Slots (0..2)
+  const populatedSlotIndices = [0, 1, 2].filter(
+    (idx) => !!item.sequenceMedia[idx]?.url
+  );
+  const populatedCount = populatedSlotIndices.length;
+
+  const getWindowForPopulatedRank = (rank: number, count: number): [number, number] => {
+    if (count <= 1) return [0, Number(duration.toFixed(2))];
+    if (count === 2) {
+      const mid = Number((duration / 2).toFixed(2));
+      return rank === 0 ? [0, mid] : [mid, Number(duration.toFixed(2))];
+    }
+    const t1 = Number((duration * (2.5 / 8)).toFixed(2));
+    const t2 = Number((duration * (5.0 / 8)).toFixed(2));
+    if (rank === 0) return [0, t1];
+    if (rank === 1) return [t1, t2];
+    return [t2, Number(duration.toFixed(2))];
+  };
+
+  let rankCursor = 0;
+  const nextSequence: ImageSequenceSlot[] = baseProject.imageSequence.map((baseSlot, idx) => {
+    const assigned = item.sequenceMedia[idx];
+    if (!assigned || !assigned.url) {
+      return {
+        ...baseSlot,
+        url: '',
+        name: '',
+        keyframes: [],
+        pendingEditTime: undefined,
+      };
+    }
+
+    const [startTime, endTime] = getWindowForPopulatedRank(rankCursor, populatedCount);
+    rankCursor++;
+
+    const chosenPreset: AutoAnimationPreset =
+      options.sequencePresetOverride === 'studio'
+        ? baseSlot.animationPreset === 'custom'
+          ? 'zoom-in'
+          : baseSlot.animationPreset || 'zoom-in'
+        : options.sequencePresetOverride;
+
+    const minZ = baseSlot.minZoom ?? 0.1;
+    const maxZ = baseSlot.maxZoom ?? 10.0;
+    const slotOverride = item.customLayout?.slotTransforms?.[idx];
+    const effectivePosX = slotOverride?.posX ?? baseSlot.posX ?? 0;
+    const effectivePosY = slotOverride?.posY ?? baseSlot.posY ?? 0;
+    const safeZoom = clampZoom(
+      slotOverride?.zoom ?? baseSlot.zoom ?? 1.0,
+      minZ,
+      maxZ
+    );
+
+    const keyframes =
+      chosenPreset === 'none'
+        ? []
+        : generateSlotPresetKeyframes(
+            chosenPreset,
+            startTime,
+            endTime,
+            effectivePosX,
+            effectivePosY,
+            baseSlot.slotNumber,
+            safeZoom,
+            minZ,
+            maxZ
+          );
+
+    return {
+      ...baseSlot,
+      url: assigned.url,
+      name: assigned.name,
+      type: assigned.type,
+      visible: true,
+      startTime,
+      endTime,
+      posX: effectivePosX,
+      posY: effectivePosY,
+      zoom: safeZoom,
+      animationPreset: chosenPreset,
+      keyframes,
+      pendingEditTime: undefined,
+    };
+  });
+
+  const needsRemap = duration !== baseDur;
+  const customLayout = item.customLayout;
+
+  // 4. Resolve per-video independent panel, branding, and background overrides
+  const nextT1Panel = customLayout?.panel
+    ? { ...baseProject.panel, ...customLayout.panel }
+    : baseProject.panel;
+
+  let nextT1PanelTransform = needsRemap
+    ? remapTrackDuration(baseProject.panelTransform, baseDur, duration)
+    : baseProject.panelTransform;
+  if (customLayout?.panel && nextT1PanelTransform) {
+    nextT1PanelTransform = {
+      ...nextT1PanelTransform,
+      posX: nextT1Panel.posX,
+      posY: nextT1Panel.posY,
+      scale: nextT1Panel.panelScale ?? nextT1PanelTransform.scale,
+      keyframes: [],
+    };
+  }
+
+  const nextT1Branding = customLayout?.branding
+    ? { ...baseProject.branding, ...customLayout.branding }
+    : baseProject.branding;
+
+  let nextT1BgTrack = needsRemap
+    ? remapTrackDuration(baseProject.adjust.bgTrack, baseDur, duration)
+    : baseProject.adjust.bgTrack;
+  const nextT1AdjustBase = customLayout?.bg
+    ? { ...baseProject.adjust, ...customLayout.bg }
+    : baseProject.adjust;
+  if (customLayout?.bg && nextT1BgTrack) {
+    nextT1BgTrack = {
+      ...nextT1BgTrack,
+      posX: nextT1AdjustBase.moveX,
+      posY: nextT1AdjustBase.moveY,
+      scale: nextT1AdjustBase.scale,
+      keyframes: [],
+    };
+  }
+
+  const nextT2Panel = customLayout?.panel
+    ? { ...baseProject.template2.panel, ...customLayout.panel }
+    : baseProject.template2.panel;
+  let nextT2PanelTransform = needsRemap
+    ? remapTrackDuration(baseProject.template2.panelTransform, baseDur, duration)
+    : baseProject.template2.panelTransform;
+  if (customLayout?.panel && nextT2PanelTransform) {
+    nextT2PanelTransform = {
+      ...nextT2PanelTransform,
+      posX: nextT2Panel.posX,
+      posY: nextT2Panel.posY,
+      scale: nextT2Panel.panelScale ?? nextT2PanelTransform.scale,
+      keyframes: [],
+    };
+  }
+
+  const nextT2Branding = customLayout?.branding
+    ? { ...baseProject.template2.branding, ...customLayout.branding }
+    : baseProject.template2.branding;
+
+  let nextT2BgTrack = needsRemap
+    ? remapTrackDuration(
+        baseProject.template2.lowerMedia.bgTrack,
+        baseDur,
+        duration
+      )
+    : baseProject.template2.lowerMedia.bgTrack;
+  const nextT2LowerMedia = customLayout?.bg
+    ? {
+        ...baseProject.template2.lowerMedia,
+        ...(customLayout.bg.moveX !== undefined
+          ? { bgMoveX: customLayout.bg.moveX }
+          : {}),
+        ...(customLayout.bg.moveY !== undefined
+          ? { bgMoveY: customLayout.bg.moveY }
+          : {}),
+        ...(customLayout.bg.scale !== undefined
+          ? { bgScale: customLayout.bg.scale }
+          : {}),
+      }
+    : baseProject.template2.lowerMedia;
+  if (customLayout?.bg && nextT2BgTrack) {
+    nextT2BgTrack = {
+      ...nextT2BgTrack,
+      posX: nextT2LowerMedia.bgMoveX,
+      posY: nextT2LowerMedia.bgMoveY,
+      scale: nextT2LowerMedia.bgScale,
+      keyframes: [],
+    };
+  }
+
+  const nextAudio = item.customAudio
+    ? { ...baseProject.audio, ...item.customAudio }
+    : baseProject.audio;
+
+  return {
+    ...baseProject,
+    id: `bulk-${item.id}`,
+    title: safeTitle,
+    durationSeconds: duration,
+    mediaUrl,
+    mediaName,
+    mediaType,
+    imageSequence: nextSequence,
+    branding: nextT1Branding,
+    panel: nextT1Panel,
+    script: nextScript,
+    adjust: {
+      ...nextT1AdjustBase,
+      bgTrack: nextT1BgTrack,
+    },
+    panelTransform: nextT1PanelTransform,
+    brandingTransform: needsRemap
+      ? remapTrackDuration(baseProject.brandingTransform, baseDur, duration)
+      : baseProject.brandingTransform,
+    textTransform: needsRemap
+      ? remapTrackDuration(baseProject.textTransform, baseDur, duration)
+      : baseProject.textTransform,
+    template2: {
+      ...baseProject.template2,
+      branding: nextT2Branding,
+      panel: nextT2Panel,
+      text: nextT2Text,
+      lowerMedia: {
+        ...nextT2LowerMedia,
+        bgTrack: nextT2BgTrack,
+      },
+      panelTransform: nextT2PanelTransform,
+      brandingTransform: needsRemap
+        ? remapTrackDuration(
+            baseProject.template2.brandingTransform,
+            baseDur,
+            duration
+          )
+        : baseProject.template2.brandingTransform,
+      textTransform: needsRemap
+        ? remapTrackDuration(
+            baseProject.template2.textTransform,
+            baseDur,
+            duration
+          )
+        : baseProject.template2.textTransform,
+    },
+    audio: nextAudio,
+  };
+}
