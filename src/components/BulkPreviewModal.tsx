@@ -192,7 +192,7 @@ export const BulkPreviewModal: React.FC<BulkPreviewModalProps> = ({
     );
   }, [previewProject, playheadTime, baseProject.imageSequence]);
 
-  const activeSlotIdx = ((activeSlot?.slotNumber ?? 1) - 1) as 0 | 1 | 2;
+  const activeSlotIdx = Math.max(0, (activeSlot?.slotNumber ?? 1) - 1);
 
   useEffect(() => {
     if (playheadRef.current > durationSec) {

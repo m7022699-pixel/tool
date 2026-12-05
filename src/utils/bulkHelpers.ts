@@ -513,36 +513,64 @@ export function buildBulkProjectFromItem(
     mediaType = baseProject.mediaType;
   }
 
-  // 3. Resolve Layer 2 Image Sequence Slots (0..2)
-  const populatedSlotIndices = [0, 1, 2].filter(
-    (idx) => !!item.sequenceMedia[idx]?.url
+  // 3. Resolve Layer 2 Image Sequence Slots (supports 1, 2, 3, 4, 5+ dynamic slots)
+  const totalSeqSlots = Math.max(
+    baseProject.imageSequence.length,
+    item.sequenceMedia.length,
+    3
   );
+  const populatedSlotIndices: number[] = [];
+  for (let idx = 0; idx < item.sequenceMedia.length; idx++) {
+    if (item.sequenceMedia[idx]?.url) {
+      populatedSlotIndices.push(idx);
+    }
+  }
   const populatedCount = populatedSlotIndices.length;
 
   const getWindowForPopulatedRank = (rank: number, count: number): [number, number] => {
     if (count <= 1) return [0, Number(duration.toFixed(2))];
-    if (count === 2) {
-      const mid = Number((duration / 2).toFixed(2));
-      return rank === 0 ? [0, mid] : [mid, Number(duration.toFixed(2))];
+    if (count === 3) {
+      const t1 = Number((duration * (2.5 / 8)).toFixed(2));
+      const t2 = Number((duration * (5.0 / 8)).toFixed(2));
+      if (rank === 0) return [0, t1];
+      if (rank === 1) return [t1, t2];
+      return [t2, Number(duration.toFixed(2))];
     }
-    const t1 = Number((duration * (2.5 / 8)).toFixed(2));
-    const t2 = Number((duration * (5.0 / 8)).toFixed(2));
-    if (rank === 0) return [0, t1];
-    if (rank === 1) return [t1, t2];
-    return [t2, Number(duration.toFixed(2))];
+    const start = Number(((rank / count) * duration).toFixed(2));
+    const end =
+      rank === count - 1
+        ? Number(duration.toFixed(2))
+        : Number((((rank + 1) / count) * duration).toFixed(2));
+    return [start, Math.max(start + 0.1, end)];
   };
 
+  const templateFallbackSlot = baseProject.imageSequence[0];
   let rankCursor = 0;
-  const nextSequence: ImageSequenceSlot[] = baseProject.imageSequence.map((baseSlot, idx) => {
+  const nextSequence: ImageSequenceSlot[] = [];
+
+  for (let idx = 0; idx < totalSeqSlots; idx++) {
+    const baseSlot: ImageSequenceSlot = baseProject.imageSequence[idx] || {
+      ...templateFallbackSlot,
+      id: `slot-${idx + 1}`,
+      slotNumber: idx + 1,
+      url: '',
+      name: '',
+      keyframes: [],
+      pendingEditTime: undefined,
+    };
+
     const assigned = item.sequenceMedia[idx];
     if (!assigned || !assigned.url) {
-      return {
+      nextSequence.push({
         ...baseSlot,
+        id: baseSlot.id || `slot-${idx + 1}`,
+        slotNumber: idx + 1,
         url: '',
         name: '',
         keyframes: [],
         pendingEditTime: undefined,
-      };
+      });
+      continue;
     }
 
     const [startTime, endTime] = getWindowForPopulatedRank(rankCursor, populatedCount);
@@ -575,14 +603,16 @@ export function buildBulkProjectFromItem(
             endTime,
             effectivePosX,
             effectivePosY,
-            baseSlot.slotNumber,
+            idx + 1,
             safeZoom,
             minZ,
             maxZ
           );
 
-    return {
+    nextSequence.push({
       ...baseSlot,
+      id: baseSlot.id || `slot-${idx + 1}`,
+      slotNumber: idx + 1,
       url: assigned.url,
       name: assigned.name,
       type: assigned.type,
@@ -595,8 +625,8 @@ export function buildBulkProjectFromItem(
       animationPreset: chosenPreset,
       keyframes,
       pendingEditTime: undefined,
-    };
-  });
+    });
+  }
 
   const needsRemap = duration !== baseDur;
   const customLayout = item.customLayout;

@@ -1,4 +1,4 @@
-import React, { useCallback, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AudioSettings,
   AutoAnimationPreset,
@@ -53,6 +53,8 @@ import {
   X,
   Music,
   Clock,
+  Clipboard,
+  Copy,
 } from 'lucide-react';
 
 interface BulkMakerTabProps {
@@ -144,6 +146,28 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
   const [expandedRowId, setExpandedRowId] = useState<string | null>(null);
   const [previewModalIndex, setPreviewModalIndex] = useState<number | null>(null);
   const [isMusicExpanded, setIsMusicExpanded] = useState<boolean>(true);
+  const [customGroupSize, setCustomGroupSize] = useState<number>(4);
+  const [activePasteRowId, setActivePasteRowId] = useState<string | null>(null);
+  const [dragOverRowId, setDragOverRowId] = useState<string | null>(null);
+  const [copiedRowMedia, setCopiedRowMedia] = useState<{
+    sourceTitle: string;
+    backgroundMedia: BulkMediaAsset | null;
+    sequenceMedia: (BulkMediaAsset | null)[];
+    hasFreshInAppCopy: boolean;
+  } | null>(null);
+  const [pasteNotice, setPasteNotice] = useState<string | null>(null);
+  const pasteNoticeTimerRef = useRef<number | null>(null);
+
+  const showPasteNotice = useCallback((msg: string) => {
+    setPasteNotice(msg);
+    if (pasteNoticeTimerRef.current !== null) {
+      window.clearTimeout(pasteNoticeTimerRef.current);
+    }
+    pasteNoticeTimerRef.current = window.setTimeout(() => {
+      setPasteNotice(null);
+      pasteNoticeTimerRef.current = null;
+    }, 3500);
+  }, []);
 
   const handleChangeBulkAudio = useCallback(
     (patch: Partial<AudioSettings>) => {
@@ -166,7 +190,7 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
 
   const [rowUploadTarget, setRowUploadTarget] = useState<{
     itemId: string;
-    target: 'bg' | 0 | 1 | 2;
+    target: 'bg' | 'append-seq' | number;
   } | null>(null);
 
   const [isBatchRendering, setIsBatchRendering] = useState<boolean>(false);
@@ -183,9 +207,15 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
   const parsedTitles = splitBulkTitles(titlesInput);
   const parsedScripts = splitBulkScripts(scriptsInput, delimiter);
 
-  const getSlotGroupSize = (mode: BulkMediaPlacement): number => {
-    if (mode === 'sequence-3') return 3;
+  const getSlotGroupSize = (
+    mode: BulkMediaPlacement,
+    customSize: number = customGroupSize
+  ): number => {
     if (mode === 'sequence-2') return 2;
+    if (mode === 'sequence-3') return 3;
+    if (mode === 'sequence-4') return 4;
+    if (mode === 'sequence-5') return 5;
+    if (mode === 'sequence-custom') return Math.max(1, Math.min(12, Math.round(customSize) || 1));
     return 1;
   };
 
@@ -193,9 +223,10 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
     entries: ParsedBulkEntry[],
     assets: BulkMediaAsset[],
     mode: BulkMediaPlacement,
-    existingQueue: BulkQueueItem[]
+    existingQueue: BulkQueueItem[],
+    customSizeOverride: number = customGroupSize
   ): BulkQueueItem[] => {
-    const groupSize = getSlotGroupSize(mode);
+    const groupSize = getSlotGroupSize(mode, customSizeOverride);
     const mediaGroups = assets.length > 0 ? Math.ceil(assets.length / groupSize) : 0;
     const totalCount = Math.max(entries.length, mediaGroups);
 
@@ -224,18 +255,21 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
           bgMedia = slice[0] || null;
         } else if (mode === 'slot-1') {
           seqMedia = [slice[0] || null, null, null];
-        } else if (mode === 'sequence-2') {
-          seqMedia = [slice[0] || null, slice[1] || null, null];
         } else {
-          seqMedia = [slice[0] || null, slice[1] || null, slice[2] || null];
+          const slotCount = Math.max(3, groupSize);
+          seqMedia = Array.from(
+            { length: slotCount },
+            (_, slotIdx) => slice[slotIdx] || null
+          );
         }
       }
 
       const bgChanged =
         (existing?.backgroundMedia?.id || '') !== (bgMedia?.id || '') ||
         (existing?.backgroundMedia?.url || '') !== (bgMedia?.url || '');
-      const seqChanged = [0, 1, 2].some(
-        (slotIdx) =>
+      const maxSeqLen = Math.max(existing?.sequenceMedia?.length ?? 0, seqMedia.length);
+      const seqChanged = Array.from({ length: maxSeqLen }).some(
+        (_, slotIdx) =>
           (existing?.sequenceMedia?.[slotIdx]?.id || '') !== (seqMedia[slotIdx]?.id || '') ||
           (existing?.sequenceMedia?.[slotIdx]?.url || '') !== (seqMedia[slotIdx]?.url || '')
       );
@@ -371,19 +405,24 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
     return added;
   };
 
-  const handleBulkMediaUpload = async (files: FileList | null) => {
+  const addDecodedAssetsToPool = (added: BulkMediaAsset[]) => {
+    if (added.length === 0) return;
+    const nextPool = [...mediaPool, ...added];
+    onMediaPoolChange(nextPool);
+    const entries = getActiveEntriesFromInputs();
+    onQueueChange((prev) =>
+      syncEntriesAndMediaToQueue(entries, nextPool, placementMode, prev)
+    );
+  };
+
+  const handleBulkMediaUpload = async (files: FileList | File[] | null) => {
     if (!files || files.length === 0) return;
     setIsProcessingMedia(true);
     setMediaError(null);
     try {
       const added = await decodeFilesToAssets(files);
       if (added.length > 0) {
-        const nextPool = [...mediaPool, ...added];
-        onMediaPoolChange(nextPool);
-        const entries = getActiveEntriesFromInputs();
-        onQueueChange((prev) =>
-          syncEntriesAndMediaToQueue(entries, nextPool, placementMode, prev)
-        );
+        addDecodedAssetsToPool(added);
       }
     } finally {
       setIsProcessingMedia(false);
@@ -417,16 +456,28 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
     );
   };
 
-  const handleRedistributeMedia = (mode: BulkMediaPlacement = placementMode) => {
+  const handleRedistributeMedia = (
+    mode: BulkMediaPlacement = placementMode,
+    customSizeOverride: number = customGroupSize
+  ) => {
     const entries = getActiveEntriesFromInputs();
+    const emptySlotCount = Math.max(3, getSlotGroupSize(mode, customSizeOverride));
     onQueueChange((prev) => {
       const cleared = prev.map((row) => ({
         ...row,
         backgroundMedia: mode === 'background' ? null : row.backgroundMedia,
         sequenceMedia:
-          mode !== 'background' ? [null, null, null] : row.sequenceMedia,
+          mode !== 'background'
+            ? Array.from({ length: emptySlotCount }, () => null)
+            : row.sequenceMedia,
       }));
-      return syncEntriesAndMediaToQueue(entries, mediaPool, mode, cleared);
+      return syncEntriesAndMediaToQueue(
+        entries,
+        mediaPool,
+        mode,
+        cleared,
+        customSizeOverride
+      );
     });
   };
 
@@ -450,40 +501,369 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
     }
   };
 
-  const handleRowFilePicked = async (files: FileList | null) => {
-    if (!files || files.length === 0 || !rowUploadTarget) return;
+  const assignAssetsToRow = (
+    itemId: string,
+    assets: BulkMediaAsset[],
+    target: 'bg' | 'append-seq' | number
+  ) => {
+    if (assets.length === 0) return;
+    onQueueChange((prev) =>
+      prev.map((row) => {
+        if (row.id !== itemId) return row;
+
+        if (target === 'bg') {
+          const nextSeq = [...row.sequenceMedia];
+          while (nextSeq.length < 3) nextSeq.push(null);
+          if (assets.length > 1) {
+            assets.slice(1).forEach((extra, idx) => {
+              nextSeq[idx] = extra;
+            });
+          }
+          return {
+            ...row,
+            backgroundMedia: assets[0],
+            sequenceMedia: nextSeq,
+            status: 'pending',
+            progressPercent: 0,
+            exportedVideo: undefined,
+            reviewed: false,
+          };
+        }
+
+        const nextSeq = [...row.sequenceMedia];
+        while (nextSeq.length < 3) nextSeq.push(null);
+
+        if (target === 'append-seq') {
+          let assetCursor = 0;
+          for (let i = 0; i < nextSeq.length && assetCursor < assets.length; i++) {
+            if (!nextSeq[i]?.url) {
+              nextSeq[i] = assets[assetCursor++];
+            }
+          }
+          while (assetCursor < assets.length) {
+            nextSeq.push(assets[assetCursor++]);
+          }
+        } else {
+          assets.forEach((asset, offset) => {
+            const slotIndex = target + offset;
+            while (nextSeq.length <= slotIndex) {
+              nextSeq.push(null);
+            }
+            nextSeq[slotIndex] = asset;
+          });
+        }
+
+        return {
+          ...row,
+          sequenceMedia: nextSeq,
+          status: 'pending',
+          progressPercent: 0,
+          exportedVideo: undefined,
+          reviewed: false,
+        };
+      })
+    );
+  };
+
+  const handleRowFilesUpload = async (
+    itemId: string,
+    files: FileList | File[],
+    target: 'bg' | 'append-seq' | number
+  ) => {
+    if (!files || files.length === 0) return;
     setIsProcessingMedia(true);
     try {
-      const added = await decodeFilesToAssets([files[0]]);
+      const added = await decodeFilesToAssets(files);
       if (added.length > 0) {
-        const asset = added[0];
-        onQueueChange((prev) =>
-          prev.map((row) => {
-            if (row.id !== rowUploadTarget.itemId) return row;
-            if (rowUploadTarget.target === 'bg') {
-              return {
-                ...row,
-                backgroundMedia: asset,
-                status: 'pending',
-                progressPercent: 0,
-              };
-            }
-            const nextSeq = [...row.sequenceMedia];
-            nextSeq[rowUploadTarget.target] = asset;
-            return {
-              ...row,
-              sequenceMedia: nextSeq,
-              status: 'pending',
-              progressPercent: 0,
-            };
-          })
+        assignAssetsToRow(itemId, added, target);
+        showPasteNotice(
+          `Added ${added.length} image${added.length > 1 ? 's' : ''} to row`
         );
       }
     } finally {
       setIsProcessingMedia(false);
+    }
+  };
+
+  const handleRowFilePicked = async (files: FileList | null) => {
+    if (!files || files.length === 0 || !rowUploadTarget) return;
+    try {
+      await handleRowFilesUpload(rowUploadTarget.itemId, files, rowUploadTarget.target);
+    } finally {
       setRowUploadTarget(null);
     }
   };
+
+  const extractClipboardMediaFiles = async (
+    dataTransfer: DataTransfer | null
+  ): Promise<File[]> => {
+    if (!dataTransfer) return [];
+    const directFiles = Array.from(dataTransfer.files || []).filter(
+      (f) => detectMediaFileType(f) !== null
+    );
+    if (directFiles.length > 0) return directFiles;
+
+    const itemFiles: File[] = [];
+    const items = Array.from(dataTransfer.items || []);
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (item.kind === 'file') {
+        const f = item.getAsFile();
+        if (f && detectMediaFileType(f) !== null) {
+          itemFiles.push(f);
+        }
+      }
+    }
+    if (itemFiles.length > 0) return itemFiles;
+
+    const html = dataTransfer.getData('text/html');
+    if (html) {
+      const dataUriMatches = Array.from(
+        html.matchAll(/src=["'](data:image\/[a-zA-Z0-9+.-]+;base64,[^"']+)["']/gi)
+      );
+      const converted: File[] = [];
+      for (let i = 0; i < dataUriMatches.length; i++) {
+        try {
+          const resp = await fetch(dataUriMatches[i][1]);
+          const blob = await resp.blob();
+          const ext = blob.type.split('/')[1]?.replace('jpeg', 'jpg') || 'png';
+          converted.push(
+            new File([blob], `pasted_${Date.now()}_${i + 1}.${ext}`, {
+              type: blob.type || 'image/png',
+            })
+          );
+        } catch {
+          // ignore malformed data URI
+        }
+      }
+      if (converted.length > 0) return converted;
+    }
+
+    return [];
+  };
+
+  const readNavigatorClipboardFiles = async (): Promise<{
+    files: File[];
+    hasInAppMarker: boolean;
+    permissionDenied: boolean;
+  }> => {
+    if (!navigator.clipboard || typeof navigator.clipboard.read !== 'function') {
+      return { files: [], hasInAppMarker: false, permissionDenied: true };
+    }
+    try {
+      const clipItems = await navigator.clipboard.read();
+      const files: File[] = [];
+      let hasInAppMarker = false;
+      for (let i = 0; i < clipItems.length; i++) {
+        const ci = clipItems[i];
+        const mediaType = ci.types.find((t) => t.startsWith('image/') || t.startsWith('video/'));
+        if (mediaType) {
+          const blob = await ci.getType(mediaType);
+          const ext = mediaType.split('/')[1]?.replace('jpeg', 'jpg') || 'png';
+          files.push(
+            new File([blob], `clipboard_${Date.now()}_${i + 1}.${ext}`, {
+              type: mediaType,
+            })
+          );
+        } else if (ci.types.includes('text/plain')) {
+          try {
+            const textBlob = await ci.getType('text/plain');
+            const text = await textBlob.text();
+            if (text === '__24SKY_ROW_MEDIA_COPY__') {
+              hasInAppMarker = true;
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+      return { files, hasInAppMarker, permissionDenied: false };
+    } catch {
+      return { files: [], hasInAppMarker: false, permissionDenied: true };
+    }
+  };
+
+  const handleCopyRowMedia = async (item: BulkQueueItem, idx: number) => {
+    const seqClone = item.sequenceMedia.map((s) =>
+      s ? { ...s, id: `bmedia-${Date.now()}-${Math.random().toString(36).slice(2, 6)}` } : null
+    );
+    const bgClone = item.backgroundMedia
+      ? {
+          ...item.backgroundMedia,
+          id: `bmedia-${Date.now()}-bg-${Math.random().toString(36).slice(2, 6)}`,
+        }
+      : null;
+    setCopiedRowMedia({
+      sourceTitle: item.title || `Video #${idx + 1}`,
+      backgroundMedia: bgClone,
+      sequenceMedia: seqClone,
+      hasFreshInAppCopy: true,
+    });
+    try {
+      await navigator.clipboard?.writeText('__24SKY_ROW_MEDIA_COPY__');
+    } catch {
+      // Clipboard write optional when not focused/allowed
+    }
+    const count =
+      (bgClone ? 1 : 0) + seqClone.filter((s) => !!s?.url).length;
+    showPasteNotice(
+      `Copied ${count} media item${count !== 1 ? 's' : ''} from #${String(idx + 1).padStart(2, '0')}`
+    );
+  };
+
+  const applyCopiedMediaToRow = (targetItemId: string, targetIdx: number) => {
+    if (!copiedRowMedia) return;
+    onQueueChange((prev) =>
+      prev.map((row) => {
+        if (row.id !== targetItemId) return row;
+        const clonedSeq = copiedRowMedia.sequenceMedia.map((s, si) =>
+          s
+            ? {
+                ...s,
+                id: `bmedia-${Date.now()}-${si}-${Math.random().toString(36).slice(2, 6)}`,
+              }
+            : null
+        );
+        while (clonedSeq.length < 3) clonedSeq.push(null);
+        const clonedBg = copiedRowMedia.backgroundMedia
+          ? {
+              ...copiedRowMedia.backgroundMedia,
+              id: `bmedia-${Date.now()}-bg-${Math.random().toString(36).slice(2, 6)}`,
+            }
+          : row.backgroundMedia;
+        return {
+          ...row,
+          backgroundMedia: clonedBg,
+          sequenceMedia: clonedSeq,
+          status: 'pending',
+          progressPercent: 0,
+          exportedVideo: undefined,
+          reviewed: false,
+        };
+      })
+    );
+    showPasteNotice(`Pasted copied media into #${String(targetIdx + 1).padStart(2, '0')}`);
+  };
+
+  const handlePasteButtonForRow = async (itemId: string, idx: number) => {
+    if (isBatchRendering) return;
+    setActivePasteRowId(itemId);
+    const { files, hasInAppMarker, permissionDenied } =
+      await readNavigatorClipboardFiles();
+
+    if (files.length > 0) {
+      setCopiedRowMedia((prev) =>
+        prev ? { ...prev, hasFreshInAppCopy: false } : prev
+      );
+      await handleRowFilesUpload(itemId, files, 'append-seq');
+      return;
+    }
+
+    if (
+      copiedRowMedia &&
+      (hasInAppMarker || copiedRowMedia.hasFreshInAppCopy || permissionDenied)
+    ) {
+      applyCopiedMediaToRow(itemId, idx);
+      return;
+    }
+
+    showPasteNotice(
+      `Row #${String(idx + 1).padStart(2, '0')} selected — press Ctrl+V to paste images`
+    );
+  };
+
+  const handlePasteButtonForPool = async () => {
+    if (isBatchRendering) return;
+    setActivePasteRowId(null);
+    const { files } = await readNavigatorClipboardFiles();
+    if (files.length > 0) {
+      setIsProcessingMedia(true);
+      try {
+        const added = await decodeFilesToAssets(files);
+        if (added.length > 0) {
+          addDecodedAssetsToPool(added);
+          showPasteNotice(
+            `Pasted ${added.length} image${added.length > 1 ? 's' : ''} into Media Pool`
+          );
+        }
+      } finally {
+        setIsProcessingMedia(false);
+      }
+      return;
+    }
+    showPasteNotice('Press Ctrl+V anywhere to paste images into Media Pool');
+  };
+
+  const pasteEventHandlerRef = useRef<(e: ClipboardEvent) => void>(() => {});
+  pasteEventHandlerRef.current = async (e: ClipboardEvent) => {
+    if (isBatchRendering || previewModalIndex !== null) return;
+    const targetEl = e.target as HTMLElement | null;
+    const tag = targetEl?.tagName?.toLowerCase();
+    const isTextInput =
+      tag === 'textarea' ||
+      tag === 'select' ||
+      targetEl?.isContentEditable ||
+      (tag === 'input' &&
+        !['file', 'button', 'checkbox', 'radio', 'submit'].includes(
+          (targetEl as HTMLInputElement).type
+        ));
+    if (isTextInput) return;
+
+    const files = await extractClipboardMediaFiles(e.clipboardData);
+    if (files.length === 0) {
+      if (
+        copiedRowMedia?.hasFreshInAppCopy &&
+        activePasteRowId &&
+        !e.clipboardData?.getData('text/plain')?.trim()
+      ) {
+        e.preventDefault();
+        const rowIdx = queue.findIndex((r) => r.id === activePasteRowId);
+        if (rowIdx >= 0) {
+          applyCopiedMediaToRow(activePasteRowId, rowIdx);
+        }
+      }
+      return;
+    }
+
+    e.preventDefault();
+    setCopiedRowMedia((prev) =>
+      prev ? { ...prev, hasFreshInAppCopy: false } : prev
+    );
+    setIsProcessingMedia(true);
+    try {
+      const added = await decodeFilesToAssets(files);
+      if (added.length === 0) return;
+      if (activePasteRowId && queue.some((r) => r.id === activePasteRowId)) {
+        const rowIdx = queue.findIndex((r) => r.id === activePasteRowId);
+        assignAssetsToRow(activePasteRowId, added, 'append-seq');
+        showPasteNotice(
+          `Pasted ${added.length} image${added.length > 1 ? 's' : ''} into #${String(
+            rowIdx + 1
+          ).padStart(2, '0')}`
+        );
+      } else {
+        addDecodedAssetsToPool(added);
+        showPasteNotice(
+          `Pasted ${added.length} image${added.length > 1 ? 's' : ''} into Media Pool`
+        );
+      }
+    } finally {
+      setIsProcessingMedia(false);
+    }
+  };
+
+  useEffect(() => {
+    const listener = (e: ClipboardEvent) => {
+      pasteEventHandlerRef.current(e);
+    };
+    window.addEventListener('paste', listener);
+    return () => {
+      window.removeEventListener('paste', listener);
+      if (pasteNoticeTimerRef.current !== null) {
+        window.clearTimeout(pasteNoticeTimerRef.current);
+      }
+    };
+  }, []);
 
   const isRowMediaReady = (item: BulkQueueItem): boolean => {
     const hasRowBg = !!item.backgroundMedia?.url;
@@ -787,6 +1167,7 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
       <input
         ref={rowMediaInputRef}
         type="file"
+        multiple
         accept=".mp4,.webm,.mov,.jpg,.jpeg,.png,.webp,.gif,image/*,video/*"
         onChange={(e) => {
           handleRowFilePicked(e.target.files);
@@ -1049,25 +1430,37 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
                 Auto-sorted by filename and paired in order with your scripts.
               </p>
             </div>
-            {mediaPool.length > 0 && (
+            <div className="flex items-center gap-2">
               <button
                 type="button"
                 disabled={isBatchRendering}
-                onClick={() => {
-                  onMediaPoolChange([]);
-                  onQueueChange((prev) =>
-                    prev.map((r) => ({
-                      ...r,
-                      backgroundMedia: null,
-                      sequenceMedia: [null, null, null],
-                    }))
-                  );
-                }}
-                className="text-xs text-neutral-400 hover:text-rose-400 cursor-pointer"
+                onClick={handlePasteButtonForPool}
+                title="Paste copied images from clipboard into Media Pool (or press Ctrl+V)"
+                className="px-2 py-1 rounded-md bg-neutral-800 hover:bg-neutral-700 text-[11px] font-medium text-amber-300 flex items-center gap-1 cursor-pointer"
               >
-                Clear Pool
+                <Clipboard className="w-3 h-3" />
+                <span>Paste</span>
               </button>
-            )}
+              {mediaPool.length > 0 && (
+                <button
+                  type="button"
+                  disabled={isBatchRendering}
+                  onClick={() => {
+                    onMediaPoolChange([]);
+                    onQueueChange((prev) =>
+                      prev.map((r) => ({
+                        ...r,
+                        backgroundMedia: null,
+                        sequenceMedia: [null, null, null],
+                      }))
+                    );
+                  }}
+                  className="text-xs text-neutral-400 hover:text-rose-400 cursor-pointer"
+                >
+                  Clear Pool
+                </button>
+              )}
+            </div>
           </div>
 
           <input
@@ -1093,7 +1486,10 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
               setIsDraggingPool(false);
               handleBulkMediaUpload(e.dataTransfer.files);
             }}
-            onClick={() => bulkUploadRef.current?.click()}
+            onClick={() => {
+              setActivePasteRowId(null);
+              bulkUploadRef.current?.click();
+            }}
             className={`border-2 border-dashed rounded-xl p-5 text-center cursor-pointer transition-colors ${
               isDraggingPool
                 ? 'border-amber-400 bg-amber-950/20'
@@ -1104,12 +1500,28 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
             <div className="text-xs font-semibold text-neutral-200">
               {isProcessingMedia
                 ? 'Decoding uploaded files...'
-                : 'Drop All Images / Videos Here or Click to Select'}
+                : 'Drop All Images / Videos Here, Click to Select, or Press Ctrl+V'}
             </div>
             <div className="text-[11px] text-neutral-400 mt-1">
-              Select 5, 10, 20+ JPG, PNG, WebP, or MP4 files at once
+              Select or paste 3, 4, 5, 10, 20+ JPG, PNG, WebP, or MP4 files at once
             </div>
           </div>
+
+          {pasteNotice && (
+            <div className="p-2 rounded-lg bg-emerald-950/50 border border-emerald-700/60 text-xs text-emerald-200 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <span>{pasteNotice}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPasteNotice(null)}
+                className="text-emerald-300/80 hover:text-white cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+          )}
 
           {mediaError && (
             <div className="p-2.5 rounded-lg bg-rose-950/50 border border-rose-800/60 text-xs text-rose-200 flex items-start gap-2">
@@ -1131,6 +1543,8 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
                     { id: 'background', label: '1 Image → Background' },
                     { id: 'sequence-2', label: '2 Images → Slots 1–2' },
                     { id: 'sequence-3', label: '3 Images → Slots 1–3' },
+                    { id: 'sequence-4', label: '4 Images → Slots 1–4' },
+                    { id: 'sequence-5', label: '5 Images → Slots 1–5' },
                   ] as { id: BulkMediaPlacement; label: string }[]
                 ).map((m) => (
                   <button
@@ -1152,6 +1566,48 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
                     {m.label}
                   </button>
                 ))}
+
+                <div
+                  className={`col-span-2 flex items-center justify-between gap-2 py-1 px-2.5 rounded-lg border transition-colors ${
+                    placementMode === 'sequence-custom'
+                      ? 'bg-amber-400/15 border-amber-400 text-amber-200'
+                      : 'bg-neutral-950 border-neutral-800 text-neutral-300'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    disabled={isBatchRendering}
+                    onClick={() => {
+                      setPlacementMode('sequence-custom');
+                      if (mediaPool.length > 0) {
+                        handleRedistributeMedia('sequence-custom', customGroupSize);
+                      }
+                    }}
+                    className="text-xs font-medium text-left flex-1 cursor-pointer"
+                  >
+                    Custom Count → Slots 1–{customGroupSize} per video
+                  </button>
+                  <input
+                    type="number"
+                    min={1}
+                    max={12}
+                    disabled={isBatchRendering}
+                    value={customGroupSize}
+                    onChange={(e) => {
+                      const nextVal = Math.max(
+                        1,
+                        Math.min(12, Math.round(Number(e.target.value) || 1))
+                      );
+                      setCustomGroupSize(nextVal);
+                      setPlacementMode('sequence-custom');
+                      if (mediaPool.length > 0) {
+                        handleRedistributeMedia('sequence-custom', nextVal);
+                      }
+                    }}
+                    aria-label="Custom number of images per video"
+                    className="w-12 bg-neutral-900 border border-neutral-700 rounded px-1.5 py-0.5 text-xs font-mono text-center text-amber-300 focus:outline-none focus:border-amber-400"
+                  />
+                </div>
               </div>
             </div>
 
@@ -1471,13 +1927,19 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
       {/* Step 3: Batch Queue (No per-row Render clutter — single Render All button above!) */}
       <div className="bg-neutral-900 border border-neutral-800 rounded-xl overflow-hidden">
         <div className="px-5 py-3.5 border-b border-neutral-800 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
             <h3 className="text-sm font-bold text-neutral-100">
               Batch Video Queue ({queue.length})
             </h3>
             <span className="text-xs text-neutral-400 font-mono tabular-nums">
               {readyCount} Ready · {queue.filter((q) => q.reviewed).length}/{queue.length} Checked · {completedCount} Rendered
             </span>
+            {pasteNotice && (
+              <span className="text-xs text-emerald-300 bg-emerald-950/60 border border-emerald-700/60 rounded-md px-2 py-0.5 flex items-center gap-1">
+                <CheckCircle2 className="w-3 h-3 shrink-0" />
+                <span>{pasteNotice}</span>
+              </span>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -1553,9 +2015,45 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
               const mediaReady = isRowMediaReady(item);
               const scriptReady = isRowScriptReady(item);
               const isExpanded = expandedRowId === item.id;
+              const isActivePasteTarget = activePasteRowId === item.id;
+              const isDragTarget = dragOverRowId === item.id;
+              const rowHasAnyMedia =
+                !!item.backgroundMedia?.url ||
+                item.sequenceMedia.some((s) => !!s?.url);
+              const visibleSlotCount = Math.max(3, item.sequenceMedia.length);
 
               return (
-                <div key={item.id} className="p-4 space-y-3 hover:bg-neutral-950/40 transition-colors">
+                <div
+                  key={item.id}
+                  onClick={() => setActivePasteRowId(item.id)}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    if (dragOverRowId !== item.id) {
+                      setDragOverRowId(item.id);
+                    }
+                  }}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                      setDragOverRowId(null);
+                    }
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setDragOverRowId(null);
+                    if (isBatchRendering) return;
+                    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                      setActivePasteRowId(item.id);
+                      handleRowFilesUpload(item.id, e.dataTransfer.files, 'append-seq');
+                    }
+                  }}
+                  className={`p-4 space-y-3 transition-colors ${
+                    isDragTarget
+                      ? 'bg-amber-950/30 ring-1 ring-inset ring-amber-400'
+                      : isActivePasteTarget
+                      ? 'bg-neutral-950/70 ring-1 ring-inset ring-amber-400/40'
+                      : 'hover:bg-neutral-950/40'
+                  }`}
+                >
                   <div className="flex flex-col lg:flex-row lg:items-center gap-4">
                     {/* Index + Title + Script Summary */}
                     <div className="flex-1 min-w-0 space-y-1.5">
@@ -1601,85 +2099,205 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
                       </div>
                     </div>
 
-                    {/* Assigned Media Thumbnails (Bg + Slots 1..3) */}
-                    <div className="flex items-center gap-2 pl-9 lg:pl-0 shrink-0">
-                      <button
-                        type="button"
-                        disabled={isBatchRendering}
-                        onClick={() => {
-                          setRowUploadTarget({ itemId: item.id, target: 'bg' });
-                          rowMediaInputRef.current?.click();
-                        }}
-                        title={
-                          item.backgroundMedia
-                            ? `Background: ${item.backgroundMedia.name} (Click to replace)`
-                            : 'Click to assign Background media'
-                        }
-                        className="w-11 h-14 rounded-lg border border-neutral-800 bg-neutral-950 overflow-hidden flex flex-col items-center justify-center relative group cursor-pointer hover:border-rose-500"
-                      >
-                        {item.backgroundMedia ? (
-                          item.backgroundMedia.type === 'video' ? (
-                            <video
-                              src={item.backgroundMedia.url}
-                              preload="metadata"
-                              className="w-full h-full object-cover"
-                              muted
-                            />
+                    {/* Assigned Media Thumbnails (Bg + Unlimited Sequence Slots + Multi-Add + Copy/Paste) */}
+                    <div className="flex flex-wrap items-center gap-1.5 pl-9 lg:pl-0 shrink-0 max-w-full lg:max-w-[360px]">
+                      <div className="relative group">
+                        <button
+                          type="button"
+                          disabled={isBatchRendering}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setActivePasteRowId(item.id);
+                            setRowUploadTarget({ itemId: item.id, target: 'bg' });
+                            rowMediaInputRef.current?.click();
+                          }}
+                          title={
+                            item.backgroundMedia
+                              ? `Background: ${item.backgroundMedia.name} (Click to replace)`
+                              : 'Click to assign Background media'
+                          }
+                          className="w-11 h-14 rounded-lg border border-neutral-800 bg-neutral-950 overflow-hidden flex flex-col items-center justify-center relative cursor-pointer hover:border-rose-500"
+                        >
+                          {item.backgroundMedia ? (
+                            item.backgroundMedia.type === 'video' ? (
+                              <video
+                                src={item.backgroundMedia.url}
+                                preload="metadata"
+                                className="w-full h-full object-cover"
+                                muted
+                              />
+                            ) : (
+                              <img
+                                src={item.backgroundMedia.url}
+                                alt={item.backgroundMedia.name}
+                                className="w-full h-full object-cover"
+                              />
+                            )
                           ) : (
-                            <img
-                              src={item.backgroundMedia.url}
-                              alt={item.backgroundMedia.name}
-                              className="w-full h-full object-cover"
-                            />
-                          )
-                        ) : (
-                          <span className="text-[9px] text-neutral-500 font-medium text-center px-0.5">
-                            Bg
-                          </span>
+                            <span className="text-[9px] text-neutral-500 font-medium text-center px-0.5">
+                              Bg
+                            </span>
+                          )}
+                        </button>
+                        {item.backgroundMedia && !isBatchRendering && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onQueueChange((prev) =>
+                                prev.map((r) =>
+                                  r.id === item.id
+                                    ? {
+                                        ...r,
+                                        backgroundMedia: null,
+                                        status: 'pending',
+                                        progressPercent: 0,
+                                        exportedVideo: undefined,
+                                      }
+                                    : r
+                                )
+                              );
+                            }}
+                            title="Clear Background"
+                            className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-black/90 hover:bg-rose-600 border border-neutral-700 text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
+                          >
+                            <X className="w-2.5 h-2.5" />
+                          </button>
                         )}
-                      </button>
+                      </div>
 
-                      {([0, 1, 2] as const).map((slotIdx) => {
+                      {Array.from({ length: visibleSlotCount }, (_, slotIdx) => {
                         const slotAsset = item.sequenceMedia[slotIdx];
                         return (
-                          <button
-                            key={slotIdx}
-                            type="button"
-                            disabled={isBatchRendering}
-                            onClick={() => {
-                              setRowUploadTarget({ itemId: item.id, target: slotIdx });
-                              rowMediaInputRef.current?.click();
-                            }}
-                            title={
-                              slotAsset
-                                ? `Slot ${slotIdx + 1}: ${slotAsset.name} (Click to replace)`
-                                : `Click to assign Slot ${slotIdx + 1}`
-                            }
-                            className="w-11 h-14 rounded-lg border border-neutral-800 bg-neutral-950 overflow-hidden flex flex-col items-center justify-center relative cursor-pointer hover:border-amber-400"
-                          >
-                            {slotAsset ? (
-                              slotAsset.type === 'video' ? (
-                                <video
-                                  src={slotAsset.url}
-                                  preload="metadata"
-                                  className="w-full h-full object-cover"
-                                  muted
-                                />
+                          <div key={slotIdx} className="relative group">
+                            <button
+                              type="button"
+                              disabled={isBatchRendering}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setActivePasteRowId(item.id);
+                                setRowUploadTarget({ itemId: item.id, target: slotIdx });
+                                rowMediaInputRef.current?.click();
+                              }}
+                              title={
+                                slotAsset
+                                  ? `Slot ${slotIdx + 1}: ${slotAsset.name} (Click to replace or select multiple images)`
+                                  : `Click to add 1 or multiple images starting at Slot ${slotIdx + 1}`
+                              }
+                              className="w-11 h-14 rounded-lg border border-neutral-800 bg-neutral-950 overflow-hidden flex flex-col items-center justify-center relative cursor-pointer hover:border-amber-400"
+                            >
+                              {slotAsset ? (
+                                slotAsset.type === 'video' ? (
+                                  <video
+                                    src={slotAsset.url}
+                                    preload="metadata"
+                                    className="w-full h-full object-cover"
+                                    muted
+                                  />
+                                ) : (
+                                  <img
+                                    src={slotAsset.url}
+                                    alt={slotAsset.name}
+                                    className="w-full h-full object-cover"
+                                  />
+                                )
                               ) : (
-                                <img
-                                  src={slotAsset.url}
-                                  alt={slotAsset.name}
-                                  className="w-full h-full object-cover"
-                                />
-                              )
-                            ) : (
-                              <span className="text-[9px] text-neutral-500 font-medium">
-                                S{slotIdx + 1}
-                              </span>
+                                <span className="text-[9px] text-neutral-500 font-medium">
+                                  S{slotIdx + 1}
+                                </span>
+                              )}
+                            </button>
+                            {slotAsset && !isBatchRendering && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onQueueChange((prev) =>
+                                    prev.map((r) => {
+                                      if (r.id !== item.id) return r;
+                                      const nextSeq = [...r.sequenceMedia];
+                                      nextSeq[slotIdx] = null;
+                                      while (
+                                        nextSeq.length > 3 &&
+                                        !nextSeq[nextSeq.length - 1]?.url
+                                      ) {
+                                        nextSeq.pop();
+                                      }
+                                      return {
+                                        ...r,
+                                        sequenceMedia: nextSeq,
+                                        status: 'pending',
+                                        progressPercent: 0,
+                                        exportedVideo: undefined,
+                                      };
+                                    })
+                                  );
+                                }}
+                                title={`Remove Slot ${slotIdx + 1}`}
+                                className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-black/90 hover:bg-rose-600 border border-neutral-700 text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
+                              >
+                                <X className="w-2.5 h-2.5" />
+                              </button>
                             )}
-                          </button>
+                          </div>
                         );
                       })}
+
+                      <div className="flex flex-col gap-1 pl-0.5">
+                        <button
+                          type="button"
+                          disabled={isBatchRendering}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setActivePasteRowId(item.id);
+                            setRowUploadTarget({
+                              itemId: item.id,
+                              target: 'append-seq',
+                            });
+                            rowMediaInputRef.current?.click();
+                          }}
+                          title="Select multiple images (3, 4, 5+) at once for this video"
+                          className="h-6 px-1.5 rounded border border-neutral-700 bg-neutral-900 hover:border-amber-400 hover:text-amber-300 text-[10px] font-medium text-neutral-300 flex items-center justify-center gap-0.5 cursor-pointer"
+                        >
+                          <Plus className="w-3 h-3" />
+                          <span>Multi</span>
+                        </button>
+
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={isBatchRendering}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handlePasteButtonForRow(item.id, idx);
+                            }}
+                            title="Paste copied images into this video (or select row & press Ctrl+V)"
+                            className={`h-6 px-1.5 rounded border text-[10px] font-medium flex items-center justify-center gap-0.5 cursor-pointer ${
+                              isActivePasteTarget
+                                ? 'border-amber-400 bg-amber-400/20 text-amber-300'
+                                : 'border-neutral-700 bg-neutral-900 hover:border-amber-400 text-neutral-300 hover:text-amber-300'
+                            }`}
+                          >
+                            <Clipboard className="w-2.5 h-2.5" />
+                            <span>Paste</span>
+                          </button>
+
+                          {rowHasAnyMedia && (
+                            <button
+                              type="button"
+                              disabled={isBatchRendering}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleCopyRowMedia(item, idx);
+                              }}
+                              title="Copy all images from this video row"
+                              className="h-6 px-1.5 rounded border border-neutral-700 bg-neutral-900 hover:border-sky-400 hover:text-sky-300 text-[10px] font-medium text-neutral-300 flex items-center justify-center cursor-pointer"
+                            >
+                              <Copy className="w-2.5 h-2.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
                     </div>
 
                     {/* Status & Actions (Preview, Save if rendered, Delete) */}

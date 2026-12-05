@@ -182,7 +182,9 @@ export const BulkTemplateSetup: React.FC<BulkTemplateSetupProps> = ({
       sequenceMedia:
         placementMode === 'background'
           ? [null, null, null]
-          : [mediaPool[0] || null, mediaPool[1] || null, mediaPool[2] || null],
+          : mediaPool.length > 0
+          ? mediaPool.slice(0, Math.max(3, Math.min(8, mediaPool.length)))
+          : [null, null, null],
       status: 'pending',
       progressPercent: 0,
     };
@@ -1273,7 +1275,7 @@ export const BulkTemplateSetup: React.FC<BulkTemplateSetupProps> = ({
                           onChange={(e) => setSyncAllSlots(e.target.checked)}
                           className="accent-amber-400 rounded"
                         />
-                        <span>Apply to all 3 slots</span>
+                        <span>Apply to all slots</span>
                       </label>
                       {!syncAllSlots && (
                         <div className="flex items-center gap-1">

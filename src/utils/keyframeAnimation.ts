@@ -291,7 +291,7 @@ export function evaluateTrackTransformAtTime(
 /**
  * Returns light default target end zoom at 100% scale (107% gentle motion).
  */
-export function getDefaultEndZoomForSlot(_slotNumber: 1 | 2 | 3): number {
+export function getDefaultEndZoomForSlot(_slotNumber: number): number {
   return 1.07;
 }
 
@@ -452,7 +452,7 @@ export function generateSlotPresetKeyframes(
   endTime: number,
   basePosX: number,
   basePosY: number,
-  _slotNumber: 1 | 2 | 3 = 1,
+  _slotNumber: number = 1,
   baseZoom: number = 1.0,
   minZoom: number = DEFAULT_MIN_ZOOM,
   maxZoom: number = DEFAULT_MAX_ZOOM

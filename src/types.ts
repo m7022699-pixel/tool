@@ -64,8 +64,8 @@ export interface SequenceTransitionSettings {
 }
 
 export interface ImageSequenceSlot {
-  id: string; // 'slot-1' | 'slot-2' | 'slot-3'
-  slotNumber: 1 | 2 | 3;
+  id: string; // 'slot-1' | 'slot-2' | 'slot-3' ...
+  slotNumber: number;
   url: string;
   name: string;
   type: 'image' | 'video';
@@ -366,7 +366,10 @@ export type BulkMediaPlacement =
   | 'background'
   | 'slot-1'
   | 'sequence-2'
-  | 'sequence-3';
+  | 'sequence-3'
+  | 'sequence-4'
+  | 'sequence-5'
+  | 'sequence-custom';
 
 export type BulkScriptDelimiter = '---' | '===' | 'blank-line';
 
