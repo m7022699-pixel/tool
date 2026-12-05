@@ -173,6 +173,8 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
   const [batchStatus, setBatchStatus] = useState<{
     currentIndex: number;
     totalCount: number;
+    activeCount: number;
+    completedCount: number;
     currentTitle: string;
     currentPercent: number;
   } | null>(null);
@@ -504,23 +506,30 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
   const renderSingleItem = async (
     item: BulkQueueItem,
     indexInQueue: number,
-    onProgressPct?: (pct: number) => void
+    onProgressPct?: (pct: number) => void,
+    options?: {
+      skipInitialStatusUpdate?: boolean;
+      allocateDownloadDelayMs?: () => number;
+    }
   ): Promise<ExportedVideo | null> => {
     const builtProject = buildBulkProjectFromItem(baseProject, item, buildOptions);
     const engine = new VideoRendererEngine();
     activeRenderersRef.current.add(engine);
 
-    onQueueChange((prev) =>
-      prev.map((r) =>
-        r.id === item.id
-          ? { ...r, status: 'rendering', progressPercent: 1, errorMessage: undefined }
-          : r
-      )
-    );
+    if (!options?.skipInitialStatusUpdate) {
+      onQueueChange((prev) =>
+        prev.map((r) =>
+          r.id === item.id
+            ? { ...r, status: 'rendering', progressPercent: 1, errorMessage: undefined }
+            : r
+        )
+      );
+    }
 
     try {
       let lastReportedPct = -1;
       let lastQueuePctBucket = -1;
+      let lastQueueUpdateMs = 0;
 
       const result = await engine.renderVideo(
         builtProject,
@@ -531,9 +540,14 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
             lastReportedPct = pct;
             onProgressPct?.(pct);
           }
-          const bucket = Math.floor(pct / 2);
-          if (bucket !== lastQueuePctBucket) {
+          const now = performance.now();
+          const bucket = Math.floor(pct / 5);
+          if (
+            pct >= 100 ||
+            (bucket !== lastQueuePctBucket && now - lastQueueUpdateMs >= 160)
+          ) {
             lastQueuePctBucket = bucket;
+            lastQueueUpdateMs = now;
             onQueueChange((prev) =>
               prev.map((r) =>
                 r.id === item.id ? { ...r, progressPercent: pct } : r
@@ -578,7 +592,14 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
           exported.duration,
           exported.mimeType
         );
-        triggerVideoDownload(exported.videoUrl, filename);
+        const delayMs = options?.allocateDownloadDelayMs?.() ?? 0;
+        if (delayMs > 0) {
+          window.setTimeout(() => {
+            triggerVideoDownload(exported.videoUrl, filename);
+          }, delayMs);
+        } else {
+          triggerVideoDownload(exported.videoUrl, filename);
+        }
       }
 
       return exported;
@@ -617,35 +638,53 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
     stopRequestedRef.current = false;
     setIsBatchRendering(true);
 
+    // Mark all targeted videos as rendering in a single state update so they visibly start together
+    const targetIds = new Set(targetItems.map(({ item }) => item.id));
+    onQueueChange((prev) =>
+      prev.map((r) =>
+        targetIds.has(r.id)
+          ? { ...r, status: 'rendering', progressPercent: 1, errorMessage: undefined }
+          : r
+      )
+    );
+
     const updatedRowsSnapshot = [...queue];
     const progressByTarget = new Array<number>(targetItems.length).fill(0);
     let completedInBatch = 0;
+    let activeNow = 0;
     let nextCursor = 0;
+    let autoDownloadOrder = 0;
 
     let lastBannerKey = '';
-    const refreshBanner = (activeTitle: string) => {
+    let lastBannerUpdateMs = 0;
+    const refreshBanner = (activeTitle: string, force: boolean = false) => {
+      const now = performance.now();
+      if (!force && now - lastBannerUpdateMs < 90) return;
       const totalPctSum = progressByTarget.reduce((sum, p) => sum + p, 0);
       const overallPct = Math.min(
         100,
         Math.round(totalPctSum / Math.max(1, targetItems.length))
       );
       const currentIdx = Math.min(targetItems.length, completedInBatch + 1);
-      const bannerKey = `${currentIdx}|${overallPct}|${activeTitle}`;
+      const bannerKey = `${currentIdx}|${activeNow}|${completedInBatch}|${overallPct}|${activeTitle}`;
       if (bannerKey === lastBannerKey) return;
       lastBannerKey = bannerKey;
+      lastBannerUpdateMs = now;
       setBatchStatus({
         currentIndex: currentIdx,
         totalCount: targetItems.length,
+        activeCount: Math.max(1, activeNow),
+        completedCount: completedInBatch,
         currentTitle: activeTitle,
         currentPercent: overallPct,
       });
     };
 
-    refreshBanner(targetItems[0].item.title);
-
-    const hwThreads =
-      typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4;
-    const concurrency = targetItems.length >= 2 ? (hwThreads >= 4 ? 2 : 1) : 1;
+    // Render all ready videos simultaneously in parallel (capped at 16 concurrent workers for memory safety)
+    const MAX_PARALLEL_BATCH = 16;
+    const concurrency = Math.min(targetItems.length, MAX_PARALLEL_BATCH);
+    activeNow = concurrency;
+    refreshBanner(targetItems[0].item.title, true);
 
     const workerLoop = async () => {
       while (!stopRequestedRef.current) {
@@ -653,12 +692,20 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
         if (myPos >= targetItems.length) break;
 
         const { item, idx } = targetItems[myPos];
-        refreshBanner(item.title);
+        refreshBanner(item.title, true);
 
-        const exported = await renderSingleItem(item, idx, (pct) => {
-          progressByTarget[myPos] = pct;
-          refreshBanner(item.title);
-        });
+        const exported = await renderSingleItem(
+          item,
+          idx,
+          (pct) => {
+            progressByTarget[myPos] = pct;
+            refreshBanner(item.title);
+          },
+          {
+            skipInitialStatusUpdate: true,
+            allocateDownloadDelayMs: () => autoDownloadOrder++ * 350,
+          }
+        );
 
         if (exported) {
           progressByTarget[myPos] = 100;
@@ -670,7 +717,8 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
           };
         }
         completedInBatch++;
-        refreshBanner(item.title);
+        activeNow = Math.max(0, Math.min(concurrency, targetItems.length - completedInBatch));
+        refreshBanner(item.title, true);
       }
     };
 
@@ -938,10 +986,11 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
       {/* Live Batch Progress Banner */}
       {isBatchRendering && batchStatus && (
         <div className="bg-neutral-900 border border-rose-800/50 rounded-xl p-4 space-y-2.5">
-          <div className="flex items-center justify-between text-xs">
+          <div className="flex items-center justify-between text-xs gap-3">
             <span className="font-semibold text-rose-400 truncate">
-              Rendering Video {batchStatus.currentIndex} of {batchStatus.totalCount} —{' '}
-              {batchStatus.currentTitle}
+              {batchStatus.activeCount > 1
+                ? `Rendering ${batchStatus.activeCount} Videos Together · ${batchStatus.completedCount}/${batchStatus.totalCount} Completed`
+                : `Rendering Video ${batchStatus.currentIndex} of ${batchStatus.totalCount} — ${batchStatus.currentTitle}`}
             </span>
             <span className="font-mono tabular-nums text-neutral-200">
               {batchStatus.currentPercent}%
@@ -956,7 +1005,7 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
             />
           </div>
           <p className="text-[11px] text-neutral-400">
-            Keep this tab open until all videos finish rendering. Completed videos are automatically added to Saved Videos.
+            All videos are encoding in parallel. Keep this tab open until completed — finished videos are automatically added to Saved Videos.
           </p>
         </div>
       )}
@@ -1273,8 +1322,11 @@ export const BulkMakerTab: React.FC<BulkMakerTabProps> = ({
               />
               <p className="text-[11px] text-neutral-400 mt-1.5">
                 Supports <span className="font-mono text-neutral-300">TITLE:</span> and{' '}
-                <span className="font-mono text-neutral-300">SCRIPT (64 words):</span> or{' '}
-                <span className="font-mono text-neutral-300">SCRIPT:</span> — titles are saved cleanly in your downloadable <span className="font-mono text-neutral-300">.txt</span> file and stripped from video captions.
+                <span className="font-mono text-neutral-300">SCRIPT (61 words):</span> or{' '}
+                <span className="font-mono text-neutral-300">SCRIPT:</span> — automatically ignores{' '}
+                <span className="font-mono text-neutral-300">TAGS:</span>,{' '}
+                <span className="font-mono text-neutral-300">DESCRIPTION:</span>, and{' '}
+                <span className="font-mono text-neutral-300">IMAGE SUGGESTIONS:</span> so only Title & Script are used.
               </p>
             </div>
           ) : (

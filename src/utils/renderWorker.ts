@@ -155,49 +155,14 @@ async function runWorkerEncode(req: RenderWorkerRequest): Promise<void> {
     renderCanvas.height = 0;
   };
 
-  let videoEncoder: VideoEncoder | null = null;
-  let cachedSourceFrame: VideoFrame | null = null;
-
-  try {
-    let supportedVideoConfig: VideoEncoderConfig;
-    try {
-      supportedVideoConfig = await selectSupportedVideoConfig(
-        width,
-        height,
-        fps,
-        bitrate,
-        preferSoftware
-      );
-    } catch (cfgErr) {
-      if (!preferSoftware) {
-        supportedVideoConfig = await selectSupportedVideoConfig(
-          width,
-          height,
-          fps,
-          bitrate,
-          true
-        );
-      } else {
-        throw cfgErr;
-      }
-    }
-
-    // Draw frame 0 and extract lightweight JPEG poster
-    renderCanvasFrame(
-      renderCanvas,
-      project,
-      bgBitmap,
-      0,
-      logoBitmap,
-      overlayMap,
-      false,
-      preRenderedPanelBitmap
+  const encodeAttempt = async (useSoftware: boolean): Promise<ArrayBuffer> => {
+    const supportedVideoConfig = await selectSupportedVideoConfig(
+      width,
+      height,
+      fps,
+      bitrate,
+      useSoftware
     );
-
-    const posterBlob = await renderCanvas.convertToBlob({
-      type: 'image/jpeg',
-      quality: 0.78,
-    });
 
     const target = new ArrayBufferTarget();
     const muxer = new Muxer({
@@ -222,8 +187,8 @@ async function runWorkerEncode(req: RenderWorkerRequest): Promise<void> {
 
     let encoderFatalErr: Error | null = null;
     let dequeueResolver: (() => void) | null = null;
-
-    videoEncoder = new VideoEncoder({
+    let attemptCachedFrame: VideoFrame | null = null;
+    const attemptEncoder = new VideoEncoder({
       output: (chunk, meta) => {
         muxer.addVideoChunk(chunk, meta);
       },
@@ -235,149 +200,195 @@ async function runWorkerEncode(req: RenderWorkerRequest): Promise<void> {
         }
       },
     });
-    videoEncoder.ondequeue = () => {
-      if (dequeueResolver && videoEncoder && videoEncoder.encodeQueueSize <= 28) {
+    const maxEncodeQueue = useSoftware ? 18 : 36;
+    attemptEncoder.ondequeue = () => {
+      if (dequeueResolver && attemptEncoder.encodeQueueSize <= Math.max(8, maxEncodeQueue - 10)) {
         const fn = dequeueResolver;
         dequeueResolver = null;
         fn();
       }
     };
-    videoEncoder.configure(supportedVideoConfig);
 
-    // Replay pre-encoded AAC audio track in <1ms
-    if (useAudioTrack && audioChunks.length > 0) {
-      for (let i = 0; i < audioChunks.length; i++) {
-        const c = audioChunks[i];
-        muxer.addAudioChunkRaw(
-          new Uint8Array(c.data),
-          c.type,
-          c.timestamp,
-          c.duration,
-          c.meta
-        );
+    try {
+      attemptEncoder.configure(supportedVideoConfig);
+
+      // Replay pre-encoded AAC audio track in <1ms
+      if (useAudioTrack && audioChunks.length > 0) {
+        for (let i = 0; i < audioChunks.length; i++) {
+          const c = audioChunks[i];
+          muxer.addAudioChunkRaw(
+            new Uint8Array(c.data),
+            c.type,
+            c.timestamp,
+            c.duration,
+            c.meta
+          );
+        }
       }
-    }
 
-    const MAX_ENCODE_QUEUE = 40;
-    const keyFrameInterval = Math.max(24, fps * 5);
-    const renderStartMs = performance.now();
-    let lastProgressMs = 0;
-    let lastProgressPct = -1;
-    let prevVisualSig = '';
+      const keyFrameInterval = Math.max(24, fps * 5);
+      const renderStartMs = performance.now();
+      let lastProgressMs = 0;
+      let lastProgressPct = -1;
+      let prevVisualSig = '';
 
-    for (let f = 0; f < totalFrames; f++) {
+      for (let f = 0; f < totalFrames; f++) {
+        if (encoderFatalErr) {
+          throw encoderFatalErr;
+        }
+
+        while (attemptEncoder.encodeQueueSize > maxEncodeQueue) {
+          await new Promise<void>((resolve) => {
+            const done = () => {
+              clearTimeout(timer);
+              resolve();
+            };
+            const timer = setTimeout(() => {
+              if (dequeueResolver === done) dequeueResolver = null;
+              resolve();
+            }, 8);
+            dequeueResolver = done;
+          });
+          if (encoderFatalErr) {
+            throw encoderFatalErr;
+          }
+        }
+
+        const timeSec = f / fps;
+        const normalizedTime =
+          totalFrames > 1 ? Math.min(1.0, f / (totalFrames - 1)) : 0;
+        const visualSig = computeFrameVisualSignature(project, timeSec, normalizedTime);
+
+        const timestampUs = Math.round((f * 1_000_000) / fps);
+        const nextTimestampUs = Math.round(((f + 1) * 1_000_000) / fps);
+        const frameDurUs = Math.max(1, nextTimestampUs - timestampUs);
+
+        if (attemptCachedFrame && f > 0 && visualSig === prevVisualSig) {
+          // Zero-copy clone: skips canvas redraw and GPU-to-CPU pixel readback completely!
+          const clonedFrame = new VideoFrame(attemptCachedFrame, {
+            timestamp: timestampUs,
+            duration: frameDurUs,
+          });
+          attemptEncoder.encode(clonedFrame, {
+            keyFrame: f === 0 || f % keyFrameInterval === 0,
+          });
+          clonedFrame.close();
+        } else {
+          if (f > 0) {
+            renderCanvasFrame(
+              renderCanvas,
+              project,
+              bgBitmap,
+              normalizedTime,
+              logoBitmap,
+              overlayMap,
+              false,
+              preRenderedPanelBitmap
+            );
+          }
+          prevVisualSig = visualSig;
+          if (attemptCachedFrame) {
+            attemptCachedFrame.close();
+          }
+          attemptCachedFrame = new VideoFrame(renderCanvas, {
+            timestamp: timestampUs,
+            duration: frameDurUs,
+          });
+          const encodeFrame = new VideoFrame(attemptCachedFrame, {
+            timestamp: timestampUs,
+            duration: frameDurUs,
+          });
+          attemptEncoder.encode(encodeFrame, {
+            keyFrame: f === 0 || f % keyFrameInterval === 0,
+          });
+          encodeFrame.close();
+        }
+
+        const now = performance.now();
+        const pct = Math.min(99, Math.round(((f + 1) / totalFrames) * 98));
+        if (
+          (pct !== lastProgressPct && now - lastProgressMs >= 100) ||
+          f === 0 ||
+          f === totalFrames - 1
+        ) {
+          lastProgressPct = pct;
+          lastProgressMs = now;
+          const elapsedSec = Math.max(0.05, (now - renderStartMs) / 1000);
+          const rate = (f + 1) / elapsedSec;
+          const remainingSec = Math.max(
+            0,
+            Math.ceil((totalFrames - (f + 1)) / Math.max(1, rate))
+          );
+          const msg: RenderWorkerResponse = {
+            type: 'progress',
+            jobId,
+            currentFrame: f + 1,
+            totalFrames,
+            progressPercent: pct,
+            timeRemainingSec: remainingSec,
+          };
+          self.postMessage(msg);
+        }
+      }
+
+      if (attemptCachedFrame) {
+        attemptCachedFrame.close();
+        attemptCachedFrame = null;
+      }
+
+      await attemptEncoder.flush();
       if (encoderFatalErr) {
         throw encoderFatalErr;
       }
 
-      while (videoEncoder.encodeQueueSize > MAX_ENCODE_QUEUE) {
-        await new Promise<void>((resolve) => {
-          const done = () => {
-            clearTimeout(timer);
-            resolve();
-          };
-          const timer = setTimeout(() => {
-            if (dequeueResolver === done) dequeueResolver = null;
-            resolve();
-          }, 8);
-          dequeueResolver = done;
-        });
-        if (encoderFatalErr) {
-          throw encoderFatalErr;
+      muxer.finalize();
+      const mp4Buffer = target.buffer;
+      if (mp4Buffer.byteLength < 4096) {
+        throw new Error(`Muxed MP4 was unexpectedly small (${mp4Buffer.byteLength} bytes)`);
+      }
+      return mp4Buffer;
+    } finally {
+      dequeueResolver = null;
+      if (attemptCachedFrame) {
+        try {
+          attemptCachedFrame.close();
+        } catch {
+          // ignore
         }
       }
-
-      const timeSec = f / fps;
-      const normalizedTime =
-        totalFrames > 1 ? Math.min(1.0, f / (totalFrames - 1)) : 0;
-      const visualSig = computeFrameVisualSignature(project, timeSec, normalizedTime);
-
-      const timestampUs = Math.round((f * 1_000_000) / fps);
-      const nextTimestampUs = Math.round(((f + 1) * 1_000_000) / fps);
-      const frameDurUs = Math.max(1, nextTimestampUs - timestampUs);
-
-      if (cachedSourceFrame && f > 0 && visualSig === prevVisualSig) {
-        // Zero-copy clone: skips canvas redraw and GPU-to-CPU pixel readback completely!
-        const clonedFrame = new VideoFrame(cachedSourceFrame, {
-          timestamp: timestampUs,
-          duration: frameDurUs,
-        });
-        videoEncoder.encode(clonedFrame, {
-          keyFrame: f === 0 || f % keyFrameInterval === 0,
-        });
-        clonedFrame.close();
-      } else {
-        if (f > 0) {
-          renderCanvasFrame(
-            renderCanvas,
-            project,
-            bgBitmap,
-            normalizedTime,
-            logoBitmap,
-            overlayMap,
-            false,
-            preRenderedPanelBitmap
-          );
-        }
-        prevVisualSig = visualSig;
-        if (cachedSourceFrame) {
-          cachedSourceFrame.close();
-        }
-        cachedSourceFrame = new VideoFrame(renderCanvas, {
-          timestamp: timestampUs,
-          duration: frameDurUs,
-        });
-        const encodeFrame = new VideoFrame(cachedSourceFrame, {
-          timestamp: timestampUs,
-          duration: frameDurUs,
-        });
-        videoEncoder.encode(encodeFrame, {
-          keyFrame: f === 0 || f % keyFrameInterval === 0,
-        });
-        encodeFrame.close();
-      }
-
-      const now = performance.now();
-      const pct = Math.min(99, Math.round(((f + 1) / totalFrames) * 98));
-      if (
-        (pct !== lastProgressPct && now - lastProgressMs >= 85) ||
-        f === 0 ||
-        f === totalFrames - 1
-      ) {
-        lastProgressPct = pct;
-        lastProgressMs = now;
-        const elapsedSec = Math.max(0.05, (now - renderStartMs) / 1000);
-        const rate = (f + 1) / elapsedSec;
-        const remainingSec = Math.max(
-          0,
-          Math.ceil((totalFrames - (f + 1)) / Math.max(1, rate))
-        );
-        const msg: RenderWorkerResponse = {
-          type: 'progress',
-          jobId,
-          currentFrame: f + 1,
-          totalFrames,
-          progressPercent: pct,
-          timeRemainingSec: remainingSec,
-        };
-        self.postMessage(msg);
+      try {
+        if (attemptEncoder.state !== 'closed') attemptEncoder.close();
+      } catch {
+        // ignore
       }
     }
+  };
 
-    if (cachedSourceFrame) {
-      cachedSourceFrame.close();
-      cachedSourceFrame = null;
-    }
+  try {
+    // Draw frame 0 once and extract lightweight JPEG poster
+    renderCanvasFrame(
+      renderCanvas,
+      project,
+      bgBitmap,
+      0,
+      logoBitmap,
+      overlayMap,
+      false,
+      preRenderedPanelBitmap
+    );
 
-    await videoEncoder.flush();
-    if (encoderFatalErr) {
-      throw encoderFatalErr;
-    }
+    const posterBlob = await renderCanvas.convertToBlob({
+      type: 'image/jpeg',
+      quality: 0.78,
+    });
 
-    muxer.finalize();
-    const mp4Buffer = target.buffer;
-    if (mp4Buffer.byteLength < 4096) {
-      throw new Error(`Muxed MP4 was unexpectedly small (${mp4Buffer.byteLength} bytes)`);
+    let mp4Buffer: ArrayBuffer;
+    try {
+      mp4Buffer = await encodeAttempt(preferSoftware);
+    } catch (hwErr) {
+      if (preferSoftware) throw hwErr;
+      // Seamless fallback to software OpenH264 inside worker when hardware encoder slots are saturated
+      mp4Buffer = await encodeAttempt(true);
     }
 
     const doneMsg: RenderWorkerResponse = {
@@ -389,20 +400,6 @@ async function runWorkerEncode(req: RenderWorkerRequest): Promise<void> {
     };
     self.postMessage(doneMsg, [mp4Buffer]);
   } finally {
-    if (cachedSourceFrame) {
-      try {
-        cachedSourceFrame.close();
-      } catch {
-        // ignore
-      }
-    }
-    if (videoEncoder) {
-      try {
-        if (videoEncoder.state !== 'closed') videoEncoder.close();
-      } catch {
-        // ignore
-      }
-    }
     disposeJobBitmaps();
   }
 }

@@ -5,6 +5,7 @@ import {
   findNumericWordIndices,
   parseScriptToBullets,
 } from '../utils/scriptParser';
+import { extractStructuredTitleAndScript } from '../utils/bulkHelpers';
 import {
   Type,
   Plus,
@@ -22,6 +23,7 @@ import {
 interface ScriptTabProps {
   script: ScriptSettings;
   onChange: (updated: Partial<ScriptSettings>) => void;
+  onTitleDetected?: (title: string) => void;
   onNext: () => void;
   onLoadPreset: (presetId: string) => void;
   autoFitInfo?: {
@@ -35,6 +37,7 @@ interface ScriptTabProps {
 export const ScriptTab: React.FC<ScriptTabProps> = ({
   script,
   onChange,
+  onTitleDetected,
   onNext,
   onLoadPreset,
   autoFitInfo,
@@ -49,9 +52,14 @@ export const ScriptTab: React.FC<ScriptTabProps> = ({
   const wordCount = script.text.trim().split(/\s+/).filter(Boolean).length;
 
   const handleRawScriptChange = (newRaw: string) => {
-    const parsedBullets = parseScriptToBullets(newRaw, bullets);
+    const extracted = extractStructuredTitleAndScript(newRaw);
+    const cleanRaw = extracted.isStructured ? extracted.script : newRaw;
+    if (extracted.isStructured && extracted.title && onTitleDetected) {
+      onTitleDetected(extracted.title);
+    }
+    const parsedBullets = parseScriptToBullets(cleanRaw, bullets);
     onChange({
-      text: newRaw,
+      text: cleanRaw,
       bullets: parsedBullets,
     });
   };

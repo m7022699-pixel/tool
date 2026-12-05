@@ -1844,6 +1844,9 @@ export default function App() {
                             },
                           }))
                         }
+                        onTitleDetected={(detectedTitle) =>
+                          setProject((prev) => ({ ...prev, title: detectedTitle }))
+                        }
                         onNext={() => setWorkspaceSubTab('media')}
                         autoFitInfo={autoFitInfo}
                       />
@@ -1855,6 +1858,9 @@ export default function App() {
                             ...prev,
                             script: { ...prev.script, ...updated },
                           }))
+                        }
+                        onTitleDetected={(detectedTitle) =>
+                          setProject((prev) => ({ ...prev, title: detectedTitle }))
                         }
                         onNext={() => setWorkspaceSubTab('media')}
                         onLoadPreset={handleLoadPreset}

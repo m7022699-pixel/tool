@@ -24,6 +24,7 @@ export interface ExportResult {
 }
 
 const fetchedAudioCache = new Map<string, ArrayBuffer>();
+const fetchedAudioPromiseCache = new Map<string, Promise<ArrayBuffer | null>>();
 const renderedAudioCache = new Map<
   string,
   { ch0: Float32Array; ch1: Float32Array }
@@ -31,9 +32,12 @@ const renderedAudioCache = new Map<
 const encodedAudioCache = new Map<string, SerializedAudioChunk[]>();
 const encodedAudioPromiseCache = new Map<string, Promise<SerializedAudioChunk[]>>();
 const decodedImgCache = new Map<string, HTMLImageElement>();
+const decodedImgPromiseCache = new Map<string, Promise<HTMLImageElement | null>>();
+const MAX_CONCURRENT_HW_ENCODERS = 2;
+let activeHardwareEncoders = 0;
 let nextWorkerJobId = 1;
 
-function setBoundedCache<T>(map: Map<string, T>, key: string, val: T, max = 4) {
+function setBoundedCache<T>(map: Map<string, T>, key: string, val: T, max = 16) {
   if (map.has(key)) map.delete(key);
   map.set(key, val);
   if (map.size > max) {
@@ -50,8 +54,11 @@ async function loadCachedImageElement(url: string): Promise<HTMLImageElement | n
     return hit;
   }
 
+  const inFlight = decodedImgPromiseCache.get(url);
+  if (inFlight) return inFlight;
+
   const isRemote = url.startsWith('http://') || url.startsWith('https://');
-  const loaded = await new Promise<HTMLImageElement | null>((resolve) => {
+  const loadPromise = new Promise<HTMLImageElement | null>((resolve) => {
     const imgEl = new Image();
     const timer = window.setTimeout(
       () => resolve(imgEl.naturalWidth > 0 ? imgEl : null),
@@ -76,10 +83,16 @@ async function loadCachedImageElement(url: string): Promise<HTMLImageElement | n
     imgEl.src = url;
   });
 
-  if (loaded && loaded.naturalWidth > 0) {
-    setBoundedCache(decodedImgCache, url, loaded, 24);
+  decodedImgPromiseCache.set(url, loadPromise);
+  try {
+    const loaded = await loadPromise;
+    if (loaded && loaded.naturalWidth > 0) {
+      setBoundedCache(decodedImgCache, url, loaded, 32);
+    }
+    return loaded;
+  } finally {
+    decodedImgPromiseCache.delete(url);
   }
-  return loaded;
 }
 
 function createFastYield(): { yieldNow: () => Promise<void>; dispose: () => void } {
@@ -443,21 +456,32 @@ export class VideoRendererEngine {
         throw new Error('Rendering cancelled by user');
       }
 
-      // Pre-fetch custom audio bytes once (cached across Bulk Maker batch renders)
+      // Pre-fetch custom audio bytes once (deduplicated + cached across parallel Bulk Maker renders)
       let cachedAudioArrayBuffer: ArrayBuffer | null = null;
       if (project.audio.enabled && project.audio.customAudioUrl) {
-        const cachedBytes = fetchedAudioCache.get(project.audio.customAudioUrl);
+        const audioUrl = project.audio.customAudioUrl;
+        const cachedBytes = fetchedAudioCache.get(audioUrl);
         if (cachedBytes) {
           cachedAudioArrayBuffer = cachedBytes;
         } else {
-          try {
-            const resp = await fetch(project.audio.customAudioUrl);
-            const buf = await resp.arrayBuffer();
-            setBoundedCache(fetchedAudioCache, project.audio.customAudioUrl, buf);
-            cachedAudioArrayBuffer = buf;
-          } catch (err) {
-            console.warn('Could not fetch custom audio:', err);
+          let fetchPromise = fetchedAudioPromiseCache.get(audioUrl);
+          if (!fetchPromise) {
+            fetchPromise = (async () => {
+              try {
+                const resp = await fetch(audioUrl);
+                const buf = await resp.arrayBuffer();
+                setBoundedCache(fetchedAudioCache, audioUrl, buf);
+                return buf;
+              } catch (err) {
+                console.warn('Could not fetch custom audio:', err);
+                return null;
+              } finally {
+                fetchedAudioPromiseCache.delete(audioUrl);
+              }
+            })();
+            fetchedAudioPromiseCache.set(audioUrl, fetchPromise);
           }
+          cachedAudioArrayBuffer = await fetchPromise;
         }
       }
 
@@ -714,14 +738,28 @@ export class VideoRendererEngine {
               };
             });
 
+            const claimedHardwareSlot = activeHardwareEncoders < MAX_CONCURRENT_HW_ENCODERS;
+            if (claimedHardwareSlot) {
+              activeHardwareEncoders++;
+            }
+
             const workerResult = await new Promise<ExportResult>((resolve, reject) => {
               const worker = new Worker(
                 new URL('./renderWorker.ts', import.meta.url),
                 { type: 'module' }
               );
               let settled = false;
+              let slotReleased = false;
+
+              const releaseHwSlot = () => {
+                if (claimedHardwareSlot && !slotReleased) {
+                  slotReleased = true;
+                  activeHardwareEncoders = Math.max(0, activeHardwareEncoders - 1);
+                }
+              };
 
               const cleanupWorker = () => {
+                releaseHwSlot();
                 signal.removeEventListener('abort', onAbort);
                 try {
                   worker.terminate();
@@ -811,6 +849,7 @@ export class VideoRendererEngine {
                 useAudioTrack: useAudioTrack && workerAudioChunks.length > 0,
                 audioSampleRate,
                 audioChunks: workerAudioChunks,
+                preferSoftware: !claimedHardwareSlot,
               };
               bitmapsTransferred = true;
               worker.postMessage(req, transferList);
@@ -1288,23 +1327,46 @@ export class VideoRendererEngine {
         }
       };
 
-      // Try WebCodecs MP4 (hardware/default first, then prefer-software fallback if hardware slots are busy)
-      try {
-        return await renderWithWebCodecsMp4(false);
-      } catch (errDefault) {
-        if (signal.aborted) throw errDefault;
-        const msg = errDefault instanceof Error ? errDefault.message : String(errDefault);
-        if (msg.toLowerCase().includes('cancelled')) throw errDefault;
-
-        console.warn('WebCodecs default attempt failed, trying software mode:', msg);
+      // Try WebCodecs MP4 (hardware/default first when slots free, then prefer-software mode)
+      const useHardwareMain = activeHardwareEncoders < MAX_CONCURRENT_HW_ENCODERS;
+      if (useHardwareMain) {
+        activeHardwareEncoders++;
+        let hwReleased = false;
+        const releaseMainHw = () => {
+          if (!hwReleased) {
+            hwReleased = true;
+            activeHardwareEncoders = Math.max(0, activeHardwareEncoders - 1);
+          }
+        };
         try {
-          await new Promise((r) => window.setTimeout(r, 150));
+          return await renderWithWebCodecsMp4(false);
+        } catch (errDefault) {
+          releaseMainHw();
+          if (signal.aborted) throw errDefault;
+          const msg = errDefault instanceof Error ? errDefault.message : String(errDefault);
+          if (msg.toLowerCase().includes('cancelled')) throw errDefault;
+
+          console.warn('WebCodecs default attempt failed, trying software mode:', msg);
+          try {
+            await new Promise((r) => window.setTimeout(r, 60));
+            return await renderWithWebCodecsMp4(true);
+          } catch (errSoft) {
+            if (signal.aborted) throw errSoft;
+            const softMsg = errSoft instanceof Error ? errSoft.message : String(errSoft);
+            if (softMsg.toLowerCase().includes('cancelled')) throw errSoft;
+            console.warn('WebCodecs unavailable, falling back to MediaRecorder WebM:', softMsg);
+          }
+        } finally {
+          releaseMainHw();
+        }
+      } else {
+        try {
           return await renderWithWebCodecsMp4(true);
         } catch (errSoft) {
           if (signal.aborted) throw errSoft;
           const softMsg = errSoft instanceof Error ? errSoft.message : String(errSoft);
           if (softMsg.toLowerCase().includes('cancelled')) throw errSoft;
-          console.warn('WebCodecs unavailable, falling back to MediaRecorder WebM:', softMsg);
+          console.warn('WebCodecs software unavailable, falling back to MediaRecorder WebM:', softMsg);
         }
       }
 

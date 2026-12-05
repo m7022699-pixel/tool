@@ -1,6 +1,11 @@
 import React from 'react';
 import { ExportedVideo } from '../types';
-import { downloadTextFile, triggerVideoDownload } from '../utils/bulkHelpers';
+import {
+  downloadTextFile,
+  formatSingleVideoFilename,
+  getSafeVideoFilename,
+  triggerVideoDownload,
+} from '../utils/bulkHelpers';
 import { Download, Trash2, Film, FileText } from 'lucide-react';
 
 interface SavedLoopsTabProps {
@@ -37,8 +42,12 @@ export const SavedLoopsTab: React.FC<SavedLoopsTabProps> = ({
 
   const handleDownloadAllSaved = () => {
     savedVideos.forEach((video, idx) => {
-      const ext = video.mimeType?.includes('mp4') ? 'mp4' : 'webm';
-      const filename = `${String(idx + 1).padStart(2, '0')}_${video.title.replace(/[^a-zA-Z0-9]/g, '_')}_${Math.round(video.duration)}s_loop.${ext}`;
+      const filename = getSafeVideoFilename(
+        video.title,
+        idx,
+        video.duration,
+        video.mimeType
+      );
       window.setTimeout(() => {
         triggerVideoDownload(video.videoUrl, filename);
       }, idx * 350);
@@ -112,7 +121,11 @@ export const SavedLoopsTab: React.FC<SavedLoopsTabProps> = ({
             <div className="flex items-center justify-between pt-2 border-t border-neutral-800">
               <a
                 href={video.videoUrl}
-                download={`${video.title.replace(/[^a-zA-Z0-9]/g, '_')}_${Math.round(video.duration)}s_loop.${video.mimeType?.includes('mp4') ? 'mp4' : 'webm'}`}
+                download={formatSingleVideoFilename(
+                  video.title,
+                  video.duration,
+                  video.mimeType
+                )}
                 className="px-3 py-1.5 bg-rose-600 hover:bg-rose-500 text-white text-xs font-medium rounded-lg flex items-center gap-1.5 transition-colors cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />

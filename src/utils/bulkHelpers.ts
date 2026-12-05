@@ -51,29 +51,51 @@ export function splitBulkScripts(
     parts = input.split(/\r?\n\s*\r?\n+/);
   }
 
-  return parts.map((p) => p.trim()).filter((p) => p.length > 0);
+  return parts
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0)
+    .map((p) => {
+      const extracted = extractStructuredTitleAndScript(p);
+      return extracted.isStructured ? extracted.script : p;
+    })
+    .filter((p) => p.length > 0);
 }
 
 export interface ParsedBulkEntry {
   title: string;
   script: string;
+  hasExplicitTitle?: boolean;
 }
 
 const TITLE_LINE_REGEX =
-  /^(?:[-*•]\s*)?(?:\d+[.)]\s*)?(?:VIDEO\s*\d*\s*[-:]\s*)?(?:TITLE|HEADING)(?:\s+\d+)?\s*:\s*(.*)$/i;
+  /^(?:[-*•]\s*)?(?:#{1,6}\s*)?(?:\d+[.)]\s*)?(?:\*\*|__)?(?:VIDEO\s*\d*\s*[-:]\s*)?(?:TITLE|HEADING)(?:\s+\d+)?(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*(.*)$/i;
 const SCRIPT_LINE_REGEX =
-  /^(?:[-*•]\s*)?SCRIPT(?:\s*\([^)]*\)|\s*\[[^\]]*\]|\s+\d+\s*(?:words?)?)?\s*:\s*(.*)$/i;
+  /^(?:[-*•]\s*)?(?:#{1,6}\s*)?(?:\*\*|__)?SCRIPT(?:\s*\([^)]*\)|\s*\[[^\]]*\]|\s+\d+\s*(?:words?)?)?(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*(.*)$/i;
 const INLINE_SCRIPT_SPLIT_REGEX =
-  /\s+(SCRIPT(?:\s*\([^)]*\)|\s*\[[^\]]*\]|\s+\d+\s*(?:words?)?)?\s*:\s*)/i;
+  /\s+((?:\*\*|__)?SCRIPT(?:\s*\([^)]*\)|\s*\[[^\]]*\]|\s+\d+\s*(?:words?)?)?(?:\*\*|__)?\s*:\s*)/i;
+const IGNORED_SECTION_LINE_REGEX =
+  /^(?:[-*•]\s*)?(?:#{1,6}\s*)?(?:\d+[.)]\s*)?(?:\*\*|__)?(?:TAGS?|HASH\s*TAGS?|KEYWORDS?|SEO\s*TAGS?|DESCRIPTION|VIDEO\s+DESCRIPTION|YOUTUBE\s+DESCRIPTION|CAPTION|POST\s+CAPTION|IMAGE\s+SUGGESTIONS?|IMAGE\s+PROMPTS?|IMAGES?|VISUAL\s+SUGGESTIONS?|VISUAL\s+PROMPTS?|VISUALS?|MEDIA\s+SUGGESTIONS?|B[-\s]?ROLL(?:\s+SUGGESTIONS?)?|FOOTAGE(?:\s+SUGGESTIONS?)?|STOCK\s+FOOTAGE|SOURCES?|CITATIONS?|REFERENCES?|THUMBNAIL(?:\s+(?:TEXT|IDEA|SUGGESTIONS?))?|HOOK\s+NOTES?|PRODUCTION\s+NOTES?|VOICEOVER\s+NOTES?|WORD\s+COUNT|ESTIMATED\s+DURATION|CTA|CALL\s+TO\s+ACTION)(?:\s*\([^)]*\)|\s*\[[^\]]*\])?(?:\*\*|__)?\s*:\s*(.*)$/i;
 const SEPARATOR_LINE_REGEX = /^\s*(?:---+|\*\*\*+|===+)\s*$/;
+
+function cleanTrailingMarkdownWrapper(text: string): string {
+  const trimmed = text.trim();
+  if (
+    (trimmed.endsWith('**') && !trimmed.slice(0, -2).includes('**')) ||
+    (trimmed.endsWith('__') && !trimmed.slice(0, -2).includes('__'))
+  ) {
+    return trimmed.slice(0, -2).trim();
+  }
+  return trimmed;
+}
 
 /**
  * Automatically detects and separates TITLE: and SCRIPT (...): blocks from combined bulk text.
+ * Ignores TAGS:, DESCRIPTION:, IMAGE SUGGESTIONS:, and any extra metadata sections/lines.
  * Supports:
- * - "TITLE: ..." followed by "SCRIPT (64 words): ..." or "SCRIPT: ..."
+ * - "TITLE: ..." followed by "SCRIPT (61 words): ..." or "SCRIPT: ..."
  * - Multiple blocks with or without blank lines or "---" separators
- * - Multi-line scripts (including bullet points) until the next TITLE:
- * - Fallback to "---" / "===" / blank-line splitting when no TITLE: tags are present
+ * - Multi-line scripts (including bullet points) until ignored metadata or next TITLE:
+ * - Fallback to "---" / "===" / blank-line splitting when no structured tags are present
  */
 export function parseSmartBulkBlocks(rawInput: string): ParsedBulkEntry[] {
   const normalized = (rawInput || '').replace(/\r\n/g, '\n').trim();
@@ -94,9 +116,14 @@ export function parseSmartBulkBlocks(rawInput: string): ParsedBulkEntry[] {
     lines.push(rawLine);
   }
 
-  const hasExplicitTags = lines.some(
-    (l) => TITLE_LINE_REGEX.test(l.trim()) || SCRIPT_LINE_REGEX.test(l.trim())
-  );
+  const hasExplicitTags = lines.some((l) => {
+    const t = l.trim();
+    return (
+      TITLE_LINE_REGEX.test(t) ||
+      SCRIPT_LINE_REGEX.test(t) ||
+      IGNORED_SECTION_LINE_REGEX.test(t)
+    );
+  });
 
   if (!hasExplicitTags) {
     // Fallback: split plain blocks by --- / === or double blank lines
@@ -111,6 +138,7 @@ export function parseSmartBulkBlocks(rawInput: string): ParsedBulkEntry[] {
     return blocks.map((block, idx) => ({
       title: deriveDefaultTitleFromScript(block, idx),
       script: block,
+      hasExplicitTitle: false,
     }));
   }
 
@@ -118,6 +146,7 @@ export function parseSmartBulkBlocks(rawInput: string): ParsedBulkEntry[] {
   let currentTitle: string | null = null;
   let currentScriptLines: string[] = [];
   let inScript = false;
+  let ignoringSection = false;
 
   const flushEntry = () => {
     const cleanScript = currentScriptLines.join('\n').trim();
@@ -126,11 +155,13 @@ export function parseSmartBulkBlocks(rawInput: string): ParsedBulkEntry[] {
       entries.push({
         title: cleanTitle || deriveDefaultTitleFromScript(cleanScript, entries.length),
         script: cleanScript,
+        hasExplicitTitle: cleanTitle.length > 0,
       });
     }
     currentTitle = null;
     currentScriptLines = [];
     inScript = false;
+    ignoringSection = false;
   };
 
   for (const line of lines) {
@@ -139,6 +170,9 @@ export function parseSmartBulkBlocks(rawInput: string): ParsedBulkEntry[] {
     if (SEPARATOR_LINE_REGEX.test(trimmed)) {
       if (currentTitle !== null || currentScriptLines.length > 0) {
         flushEntry();
+      } else {
+        ignoringSection = false;
+        inScript = false;
       }
       continue;
     }
@@ -148,24 +182,32 @@ export function parseSmartBulkBlocks(rawInput: string): ParsedBulkEntry[] {
       if (currentTitle !== null || currentScriptLines.length > 0) {
         flushEntry();
       }
-      currentTitle = titleMatch[1].trim();
+      currentTitle = cleanTrailingMarkdownWrapper(titleMatch[1]);
       inScript = false;
+      ignoringSection = false;
       continue;
     }
 
     const scriptMatch = trimmed.match(SCRIPT_LINE_REGEX);
     if (scriptMatch) {
       inScript = true;
-      const inlineBody = scriptMatch[1].trim();
+      ignoringSection = false;
+      const inlineBody = cleanTrailingMarkdownWrapper(scriptMatch[1]);
       if (inlineBody) {
         currentScriptLines.push(inlineBody);
       }
       continue;
     }
 
+    if (IGNORED_SECTION_LINE_REGEX.test(trimmed)) {
+      inScript = false;
+      ignoringSection = true;
+      continue;
+    }
+
     if (!trimmed) {
-      // Preserve single blank line inside multi-line script only if we already started script
-      if (inScript && currentScriptLines.length > 0) {
+      // Preserve single blank line inside multi-line script only when actively reading script
+      if (inScript && !ignoringSection && currentScriptLines.length > 0) {
         if (currentScriptLines[currentScriptLines.length - 1] !== '') {
           currentScriptLines.push('');
         }
@@ -173,7 +215,12 @@ export function parseSmartBulkBlocks(rawInput: string): ParsedBulkEntry[] {
       continue;
     }
 
-    // Normal text line
+    if (ignoringSection) {
+      // Ignore continuation lines under TAGS:, DESCRIPTION:, IMAGE SUGGESTIONS:, etc.
+      continue;
+    }
+
+    // Normal script line
     if (inScript) {
       currentScriptLines.push(trimmed);
     } else if (currentTitle !== null) {
@@ -181,7 +228,7 @@ export function parseSmartBulkBlocks(rawInput: string): ParsedBulkEntry[] {
       inScript = true;
       currentScriptLines.push(trimmed);
     } else {
-      // Text appeared before any TITLE:/SCRIPT: header
+      // Text appeared before any TAGS:/SCRIPT: header
       inScript = true;
       currentScriptLines.push(trimmed);
     }
@@ -192,6 +239,58 @@ export function parseSmartBulkBlocks(rawInput: string): ParsedBulkEntry[] {
   }
 
   return entries;
+}
+
+/**
+ * Extracts clean title & script when a user pastes Claude/structured blocks into a single-video script input.
+ * Leaves normal plain scripts untouched (isStructured = false).
+ */
+export function extractStructuredTitleAndScript(rawInput: string): {
+  isStructured: boolean;
+  title?: string;
+  script: string;
+  hasExplicitTitle: boolean;
+} {
+  const normalized = (rawInput || '').replace(/\r\n/g, '\n');
+  const lines = normalized.split('\n');
+  const hasExplicitTags = lines.some((l) => {
+    const t = l.trim();
+    return (
+      TITLE_LINE_REGEX.test(t) ||
+      SCRIPT_LINE_REGEX.test(t) ||
+      IGNORED_SECTION_LINE_REGEX.test(t)
+    );
+  });
+
+  if (!hasExplicitTags) {
+    return {
+      isStructured: false,
+      script: rawInput,
+      hasExplicitTitle: false,
+    };
+  }
+
+  const entries = parseSmartBulkBlocks(normalized);
+  if (entries.length === 0) {
+    return {
+      isStructured: true,
+      script: '',
+      hasExplicitTitle: false,
+    };
+  }
+
+  const firstExplicitTitle = entries.find((e) => e.hasExplicitTitle)?.title;
+  const combinedScript = entries
+    .map((e) => e.script)
+    .filter(Boolean)
+    .join('\n\n');
+
+  return {
+    isStructured: true,
+    title: firstExplicitTitle,
+    script: combinedScript,
+    hasExplicitTitle: !!firstExplicitTitle,
+  };
 }
 
 export function deriveDefaultTitleFromScript(
@@ -207,6 +306,23 @@ export function deriveDefaultTitleFromScript(
   return words.length < firstLine.length ? `${words}...` : words;
 }
 
+export function formatSingleVideoFilename(
+  title: string,
+  durationSec: number,
+  mimeType?: string
+): string {
+  const ext = mimeType?.includes('mp4') ? 'mp4' : 'webm';
+  const cleanTitle = (title || 'Video')
+    .replace(/#\S+/g, '')
+    .trim()
+    .replace(/[<>:"/\\|?*\x00-\x1F]/g, '')
+    .replace(/\s+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 80);
+  return `${cleanTitle || 'Video'}_${Math.round(durationSec)}s.${ext}`;
+}
+
 export function getSafeVideoFilename(
   title: string,
   index: number,
@@ -220,6 +336,7 @@ export function getSafeVideoFilename(
     .trim()
     .replace(/[<>:"/\\|?*\x00-\x1F]/g, '')
     .replace(/\s+/g, '_')
+    .replace(/_+/g, '_')
     .replace(/^_+|_+$/g, '')
     .slice(0, 80);
   return `${numPrefix}_${cleanTitle || 'Video'}_${Math.round(durationSec)}s.${ext}`;

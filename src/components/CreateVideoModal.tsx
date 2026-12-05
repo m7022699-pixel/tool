@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { VideoProject, RenderProgress, ExportedVideo, AudioSettings } from '../types';
 import { VideoRendererEngine, ExportResult } from '../utils/videoExporter';
+import { formatSingleVideoFilename } from '../utils/bulkHelpers';
 import {
   X,
   CheckCircle2,
@@ -136,8 +137,11 @@ export const CreateVideoModal: React.FC<CreateVideoModalProps> = ({
     if (!exportResult) return;
     const a = document.createElement('a');
     a.href = exportResult.videoUrl;
-    const ext = exportResult.mimeType.includes('mp4') ? 'mp4' : 'webm';
-    a.download = `${project.title.replace(/[^a-zA-Z0-9]/g, '_')}_${Math.round(exportResult.durationSec)}s_loop.${ext}`;
+    a.download = formatSingleVideoFilename(
+      project.title,
+      exportResult.durationSec,
+      exportResult.mimeType
+    );
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);

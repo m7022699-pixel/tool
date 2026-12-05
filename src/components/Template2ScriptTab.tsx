@@ -5,6 +5,7 @@ import {
   mapSelectionRangeToWordIndices,
   parseParagraphTokens,
 } from '../utils/scriptParser';
+import { extractStructuredTitleAndScript } from '../utils/bulkHelpers';
 import {
   Type,
   Highlighter,
@@ -19,6 +20,7 @@ import {
 interface Template2ScriptTabProps {
   textSettings: Template2TextSettings;
   onChange: (updated: Partial<Template2TextSettings>) => void;
+  onTitleDetected?: (title: string) => void;
   onNext: () => void;
   autoFitInfo?: {
     usedFontSize: number;
@@ -40,6 +42,7 @@ const T2_FONTS = [
 export const Template2ScriptTab: React.FC<Template2ScriptTabProps> = ({
   textSettings,
   onChange,
+  onTitleDetected,
   onNext,
   autoFitInfo,
 }) => {
@@ -53,10 +56,15 @@ export const Template2ScriptTab: React.FC<Template2ScriptTabProps> = ({
   const blueSet = new Set(textSettings.blueWords || []);
 
   const handleTextChange = (newContent: string) => {
-    const { flatWords: nextWords } = parseParagraphTokens(newContent);
+    const extracted = extractStructuredTitleAndScript(newContent);
+    const cleanContent = extracted.isStructured ? extracted.script : newContent;
+    if (extracted.isStructured && extracted.title && onTitleDetected) {
+      onTitleDetected(extracted.title);
+    }
+    const { flatWords: nextWords } = parseParagraphTokens(cleanContent);
     const maxIdx = nextWords.length;
     onChange({
-      content: newContent,
+      content: cleanContent,
       orangeWords: (textSettings.orangeWords || []).filter((i) => i < maxIdx),
       blueWords: (textSettings.blueWords || []).filter((i) => i < maxIdx),
     });
